@@ -242,6 +242,82 @@ fn run(csv_path: &Path) -> Result<()> {
 
 ---
 
+## Python, R & Stata Wrappers
+
+Zero-extra-crate wrappers let Python, R, and Stata users call the compiled `bartik` binary (crate `bartik-cli`, built once with `cargo build --release`) without PyO3, extendr, CFFI, or external SSC/CRAN builds. All three wrappers auto-discover `bartik` from `BARTIK_BIN`, `CARGO_TARGET_DIR`, `target/release/`, or `$PATH`, and marshal data losslessly via temporary CSV/JSON files.
+
+### Python (`wrappers/python/bartik_py.py`)
+
+Requires only the standard library and `numpy`; returns a `BartikResult` dataclass with `np.ndarray` fields (`alpha_weights`, `beta_k`, `ci_bhj`, `ci_akm`, `ci_akm0`, `akm_quadratic_coeffs`, and top-industry / leave-one-out arrays):
+
+```python
+import sys
+sys.path.insert(0, "wrappers/python")
+import bartik_py as bp
+
+# Estimate directly from NumPy arrays (or pandas DataFrame shares)
+res = bp.estimate(
+    y, x, shares, shocks,
+    controls=controls, weights=weights,
+    region_clusters=region_clusters, shock_clusters=shock_clusters,
+    dof="hc0", shock_mode="projected",
+)
+print(res.summary())
+print(res.alpha_weights.shape, res.ci_bhj, res.ci_akm0)
+
+# Or run directly on any long/wide shift-share CSV
+res_csv = bp.estimate_csv("benchmarks/data/parity.csv")
+```
+
+Run the built-in doctest and standalone example:
+
+```bash
+python3 -m doctest -v wrappers/python/bartik_py.py
+python3 wrappers/python/bartik_py.py
+```
+
+### R (`wrappers/r/bartik.R`)
+
+Uses `data.table::fwrite` for fast temporary CSV marshaling (with a base-R fallback if `data.table` or `jsonlite` is absent) and returns a tidy `bartik_result` list containing `data.frame` tables (`summary`, `top_industries`, `rotemberg_weights`, `leave_one_out`, `overid`) plus `scalars`:
+
+```r
+source("wrappers/r/bartik.R")
+
+res <- bartik_estimate(
+  y = y, x = x, shares = shares, shocks = shocks,
+  controls = controls, weights = weights,
+  region_clusters = region_clusters, shock_clusters = shock_clusters,
+  dof = "hc0", shock_mode = "projected"
+)
+print(res)
+res$summary
+head(res$rotemberg_weights)
+
+# Or run directly on an existing CSV
+res_csv <- bartik_estimate_csv("benchmarks/data/parity.csv")
+```
+
+### Stata (`wrappers/stata/bartik.ado`)
+
+Zero-dependency `.ado` command using Mata for lossless double-precision CSV export and JSON parsing plus `shell` invocation. Stores `e(b)`, `e(V)`, `e(summary)`, and full diagnostic scalars in both `e()` and `r()`:
+
+```stata
+adopath ++ "wrappers/stata"
+
+* Estimate from in-memory panel (shocks() accepts a Stata matrix, varlist, or CSV path)
+bartik y x w_0 w_1 [aw=weight], shares(s_0-s_49) shocks(G) ///
+    scluster(SC) rcluster(state) dof(hc0) shockmode(projected) vce(bhj)
+
+display e(beta_ssiv) "  SE_BHJ=" e(se_bhj) "  SE_AKM=" e(se_akm) "  SE_AKM0=" e(se_akm0)
+display "F_KP=" r(F_kp) "  N_eff=" r(n_eff_shock) "  sum(alpha)=" r(alpha_sum)
+matrix list e(summary)
+
+* Or estimate directly on a self-contained CSV file
+bartik, input("benchmarks/data/parity.csv") dof(hc0) shockmode(projected)
+```
+
+---
+
 ## Numerical Parity & Verification
 
 Target parity tolerance across all four engines is **`1e-10`** (`abs_diff <= tol`).
