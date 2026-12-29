@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/bartik-core", "crates/bartik-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+description = "Shift-Share (Bartik) Instrumental Variables: Rotemberg Weights, BHJ Shock-Level IV & AKM Inference in Pure Base Rust"
+readme = "README.md"
+keywords = ["econometrics", "bartik", "shift-share", "rotemberg", "instrumental-variables"]
+categories = ["science", "mathematics", "algorithms"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
