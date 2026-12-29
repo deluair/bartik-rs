@@ -1072,6 +1072,28 @@ fn cmd_bench(opts: &CliOptions) -> Result<()> {
         .fold(f64::NEG_INFINITY, f64::max);
     let mean_ms = warm_runs_ms.iter().sum::<f64>() / (warm_runs_ms.len() as f64);
 
+    let primary_threads = effective_num_threads();
+    let threads_1_ms = if primary_threads > 1 {
+        set_num_threads(Some(1));
+        // One warmup pass followed by `opts.runs` timed passes at 1 thread.
+        let _ = estimate_parity_suite(&data, &cfg)?;
+        let mut t1_runs = Vec::with_capacity(opts.runs);
+        for _ in 0..opts.runs {
+            let t0 = Instant::now();
+            let _ = estimate_parity_suite(&data, &cfg)?;
+            t1_runs.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+        set_num_threads(opts.threads);
+        median_f64(&t1_runs)
+    } else {
+        median_ms
+    };
+    let scaling_speedup = if median_ms > 0.0 {
+        threads_1_ms / median_ms
+    } else {
+        1.0
+    };
+
     let n_controls = data.controls.as_ref().map(|c| c.cols()).unwrap_or(0);
     let mut entries = vec![
         (
@@ -1088,7 +1110,7 @@ fn cmd_bench(opts: &CliOptions) -> Result<()> {
         ),
         (
             "threads".to_string(),
-            JsonValue::Number(effective_num_threads() as f64),
+            JsonValue::Number(primary_threads as f64),
         ),
         ("runs".to_string(), JsonValue::Number(opts.runs as f64)),
         ("load_ms".to_string(), JsonValue::Number(load_ms)),
@@ -1108,9 +1130,23 @@ fn cmd_bench(opts: &CliOptions) -> Result<()> {
             ),
         ),
         ("median_ms".to_string(), JsonValue::Number(median_ms)),
+        ("scale_ms_median".to_string(), JsonValue::Number(median_ms)),
         ("min_ms".to_string(), JsonValue::Number(min_ms)),
         ("max_ms".to_string(), JsonValue::Number(max_ms)),
         ("mean_ms".to_string(), JsonValue::Number(mean_ms)),
+        (
+            "threads_scaling".to_string(),
+            JsonValue::Object(vec![
+                ("threads_1".to_string(), JsonValue::Number(1.0)),
+                ("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms)),
+                (
+                    "threads_n".to_string(),
+                    JsonValue::Number(primary_threads as f64),
+                ),
+                ("threads_n_ms".to_string(), JsonValue::Number(median_ms)),
+                ("speedup".to_string(), JsonValue::Number(scaling_speedup)),
+            ]),
+        ),
         (
             "se_bhj_hc1".to_string(),
             last_parity

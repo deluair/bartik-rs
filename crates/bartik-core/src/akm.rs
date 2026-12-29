@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use crate::bhj::{residualize_shock_vec, shock_control_qr};
 use crate::error::{BartikError, Result};
 use crate::linalg::{
-    dot_kahan_unchecked, matrix_to_col_major, normal_quantile, normal_two_sided_p,
-    pseudoinverse_solve, qr_pivoted_col_major, solve_quadratic_inequality, two_sum,
-    weighted_dot_kahan, Matrix,
+    axpy_sub_4x, dot_kahan_unchecked, matrix_to_col_major, normal_quantile, normal_two_sided_p,
+    pseudoinverse_solve, qr_pivoted_col_major, qr_unpivoted_blocked_col_major,
+    solve_quadratic_inequality, two_sum, weighted_dot_kahan, Matrix,
 };
 use crate::ssiv::{compute_fwl_projection, conventional_location_ses, FwlProjection};
 use crate::types::{ConfidenceSet, DofCorrection, ShiftShareData};
@@ -171,50 +171,100 @@ pub(crate) fn estimate_akm_from_fwl(
                 .map(|(&bl, &se)| bl * se)
                 .collect();
             if n_loc >= n_shocks {
-                // Fast flat column-major QR solve without constructing Q.
-                let mut tilde_s_cm = matrix_to_col_major(&data.shares);
-                for col in tilde_s_cm.chunks_exact_mut(n_loc) {
-                    let mut cc = col.chunks_exact_mut(4);
-                    let mut cs = sqrt_e.chunks_exact(4);
-                    for (dst, s) in cc.by_ref().zip(cs.by_ref()) {
-                        dst[0] *= s[0];
-                        dst[1] *= s[1];
-                        dst[2] *= s[2];
-                        dst[3] *= s[3];
-                    }
-                    for (dst, &s) in cc.into_remainder().iter_mut().zip(cs.remainder().iter()) {
-                        *dst *= s;
-                    }
-                }
-                let raw_qr =
-                    qr_pivoted_col_major(n_loc, n_shocks, &mut tilde_s_cm, false, Some(&tilde_b))?;
-                if raw_qr.rank == n_shocks {
-                    let rhs = raw_qr.qt_rhs.ok_or(BartikError::SingularMatrix {
-                        context: "AKM projected shock QR rhs",
-                    })?;
-                    let r_raw = raw_qr.r.as_slice();
-                    let mut y_sol = vec![0.0; n_shocks];
-                    for i in (0..n_shocks).rev() {
-                        let row_tail = &r_raw[i * n_shocks + (i + 1)..(i + 1) * n_shocks];
-                        let sum = dot_kahan_unchecked(row_tail, &y_sol[i + 1..n_shocks]);
-                        y_sol[i] = (rhs[i] - sum) / r_raw[i * n_shocks + i];
-                    }
-                    let mut x_sol = vec![0.0; n_shocks];
-                    for (pos, &orig_col) in raw_qr.perm.iter().enumerate() {
-                        x_sol[orig_col] = y_sol[pos];
-                    }
-                    x_sol
-                } else {
-                    let raw = data.shares.as_slice();
-                    let mut tilde_s_data = vec![0.0; n_loc * n_shocks];
-                    for (l, &se) in sqrt_e.iter().enumerate().take(n_loc) {
-                        let off = l * n_shocks;
-                        for k in 0..n_shocks {
-                            tilde_s_data[off + k] = raw[off + k] * se;
+                // Fast blocked dgeqrf solve without constructing Q or copying R (strictly guarded).
+                let build_tilde_s_cm = || {
+                    let mut cm = matrix_to_col_major(&data.shares);
+                    for col in cm.chunks_exact_mut(n_loc) {
+                        let mut cc = col.chunks_exact_mut(4);
+                        let mut cs = sqrt_e.chunks_exact(4);
+                        for (dst, s) in cc.by_ref().zip(cs.by_ref()) {
+                            dst[0] *= s[0];
+                            dst[1] *= s[1];
+                            dst[2] *= s[2];
+                            dst[3] *= s[3];
+                        }
+                        for (dst, &s) in cc.into_remainder().iter_mut().zip(cs.remainder().iter()) {
+                            *dst *= s;
                         }
                     }
-                    let tilde_s = Matrix::new(n_loc, n_shocks, tilde_s_data)?;
-                    pseudoinverse_solve(&tilde_s, &tilde_b)?
+                    cm
+                };
+                let mut tilde_s_cm = build_tilde_s_cm();
+                let fast_sol = if let Some(fast_qr) = qr_unpivoted_blocked_col_major(
+                    n_loc,
+                    n_shocks,
+                    &mut tilde_s_cm,
+                    false,
+                    Some(&tilde_b),
+                    false,
+                )? {
+                    if fast_qr.rank == n_shocks {
+                        let rhs = fast_qr.qt_rhs.ok_or(BartikError::SingularMatrix {
+                            context: "AKM projected shock blocked QR rhs",
+                        })?;
+                        let mut x_sol = vec![0.0; n_shocks];
+                        let mut rhs_work = rhs[..n_shocks].to_vec();
+                        for i in (0..n_shocks).rev() {
+                            let xi = rhs_work[i] / tilde_s_cm[i * n_loc + i];
+                            x_sol[i] = xi;
+                            axpy_sub_4x(
+                                &mut rhs_work[..i],
+                                &tilde_s_cm[i * n_loc..i * n_loc + i],
+                                xi,
+                            );
+                        }
+                        if x_sol.iter().all(|v| v.is_finite()) {
+                            Some(x_sol)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(x_sol) = fast_sol {
+                    x_sol
+                } else {
+                    // Rebuild clean unmutated matrix only on the rare fallback path.
+                    let mut clean_cm = build_tilde_s_cm();
+                    let raw_qr = qr_pivoted_col_major(
+                        n_loc,
+                        n_shocks,
+                        &mut clean_cm,
+                        false,
+                        Some(&tilde_b),
+                    )?;
+                    if raw_qr.rank == n_shocks {
+                        let rhs = raw_qr.qt_rhs.ok_or(BartikError::SingularMatrix {
+                            context: "AKM projected shock QR rhs",
+                        })?;
+                        let r_raw = raw_qr.r.as_slice();
+                        let mut y_sol = vec![0.0; n_shocks];
+                        for i in (0..n_shocks).rev() {
+                            let row_tail = &r_raw[i * n_shocks + (i + 1)..(i + 1) * n_shocks];
+                            let sum = dot_kahan_unchecked(row_tail, &y_sol[i + 1..n_shocks]);
+                            y_sol[i] = (rhs[i] - sum) / r_raw[i * n_shocks + i];
+                        }
+                        let mut x_sol = vec![0.0; n_shocks];
+                        for (pos, &orig_col) in raw_qr.perm.iter().enumerate() {
+                            x_sol[orig_col] = y_sol[pos];
+                        }
+                        x_sol
+                    } else {
+                        let raw = data.shares.as_slice();
+                        let mut tilde_s_data = vec![0.0; n_loc * n_shocks];
+                        for (l, &se) in sqrt_e.iter().enumerate().take(n_loc) {
+                            let off = l * n_shocks;
+                            for k in 0..n_shocks {
+                                tilde_s_data[off + k] = raw[off + k] * se;
+                            }
+                        }
+                        let tilde_s = Matrix::new(n_loc, n_shocks, tilde_s_data)?;
+                        pseudoinverse_solve(&tilde_s, &tilde_b)?
+                    }
                 }
             } else {
                 let raw = data.shares.as_slice();
@@ -257,8 +307,8 @@ pub(crate) fn estimate_akm_from_fwl(
         }
     };
 
-    // Sector-aggregated residuals: R^Y = S^T (Omega Y^perp), R^X = S^T (Omega X^perp),
-    // R_hat = S^T (Omega u_hat).
+    // Sector-aggregated residuals in a single cache-sequential pass over S:
+    // R^Y = S^T (Omega Y^perp), R^X = S^T (Omega X^perp), R_hat = S^T (Omega u_hat).
     let ey: Vec<f64> = e.iter().zip(y_p.iter()).map(|(&w, &y)| w * y).collect();
     let ex: Vec<f64> = e.iter().zip(x_p.iter()).map(|(&w, &x)| w * x).collect();
     let eu: Vec<f64> = e
@@ -266,9 +316,10 @@ pub(crate) fn estimate_akm_from_fwl(
         .zip(residuals.iter())
         .map(|(&w, &u)| w * u)
         .collect();
-    let r_y = data.shares.transpose_matvec(&ey)?;
-    let r_x = data.shares.transpose_matvec(&ex)?;
-    let sector_residuals = data.shares.transpose_matvec(&eu)?;
+    let mut r_all = data.shares.transpose_matvec_multi(&[&ey, &ex, &eu])?;
+    let sector_residuals = r_all.pop().unwrap_or_default();
+    let r_x = r_all.pop().unwrap_or_default();
+    let r_y = r_all.pop().unwrap_or_default();
 
     // Cluster-aggregated components A_c^Y, A_c^X, A_hat_c without per-cluster Vec allocations.
     let (a_y_clusters, a_x_clusters, a_hat_clusters): (Vec<f64>, Vec<f64>, Vec<f64>) =

@@ -6,10 +6,10 @@ use std::thread;
 
 use crate::error::{BartikError, Result};
 use crate::linalg::{
-    axpy_add_4x, chi2_sf, compensated_sum, dot_kahan, dot_kahan_unchecked,
-    generalized_min_eigen_2x2, matrix_to_col_major, norm_sq_4x, normal_quantile,
-    normal_two_sided_p, num_worker_threads_for_work, orthogonalize_col_major_against_q,
-    qr_pivoted_col_major, solve_quadratic_inequality, transpose_tiled_into, two_sum,
+    chi2_sf, compensated_sum, dot_kahan, dot_kahan_unchecked, generalized_min_eigen_2x2,
+    matrix_to_col_major, norm_sq_4x, normal_quantile, normal_two_sided_p,
+    num_worker_threads_for_work, orthogonalize_col_major_against_q, qr_pivoted_col_major,
+    qr_unpivoted_blocked_col_major, solve_quadratic_inequality, syrk_upper_col_major, two_sum,
     weighted_dot_kahan, weighted_mean_var, CholeskyFactor, Matrix, PARALLEL_WORK_THRESHOLD,
 };
 use crate::ssiv::{
@@ -205,11 +205,19 @@ struct RotembergWorkspace {
 }
 
 impl RotembergWorkspace {
-    fn new(n_loc: usize) -> Self {
-        Self {
-            s_k_perp: vec![0.0; n_loc],
-            a_y: vec![0.0; n_loc],
-            a_x: vec![0.0; n_loc],
+    fn new(n_loc: usize, need_ar: bool) -> Self {
+        if need_ar {
+            Self {
+                s_k_perp: vec![0.0; n_loc],
+                a_y: vec![0.0; n_loc],
+                a_x: vec![0.0; n_loc],
+            }
+        } else {
+            Self {
+                s_k_perp: Vec::new(),
+                a_y: Vec::new(),
+                a_x: Vec::new(),
+            }
         }
     }
 }
@@ -356,6 +364,8 @@ fn compute_raw_and_tilde_shares_cm(
 }
 
 /// Evaluates one industry's Rotemberg statistics using reusable workspace buffers (zero inner allocations).
+/// Uses the exact identity `tilde_x - phi_k * tilde_s_k = sqrt_e * v_k` so `F_hom` and `F_ehw`
+/// avoid division by `sqrt_e` and avoid allocating `inv_sqrt_e` / `s_k_perp` when `compute_ar == false`.
 #[allow(clippy::too_many_arguments)]
 fn compute_single_industry(
     k: usize,
@@ -363,8 +373,9 @@ fn compute_single_industry(
     g_k: f64,
     raw_s_k: &[f64],
     tilde_s_k: &[f64],
-    inv_sqrt_e: &[f64],
+    sqrt_e: &[f64],
     weights_norm: &[f64],
+    w_sum: f64,
     tilde_y: &[f64],
     tilde_x: &[f64],
     y_perp: &[f64],
@@ -391,31 +402,107 @@ fn compute_single_industry(
         None
     };
 
-    let (share_mean, share_var) = weighted_mean_var(raw_s_k, weights_norm)?;
-
-    for l in 0..n_loc {
-        ws.s_k_perp[l] = tilde_s_k[l] * inv_sqrt_e[l];
+    let share_mean = dot_kahan_unchecked(raw_s_k, weights_norm) / w_sum;
+    let (mut vs0, mut vs1, mut vs2, mut vs3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut vc0, mut vc1, mut vc2, mut vc3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut cs_raw = raw_s_k.chunks_exact(4);
+    let mut cw_raw = weights_norm.chunks_exact(4);
+    for (xv, wv) in cs_raw.by_ref().zip(cw_raw.by_ref()) {
+        let d0 = xv[0] - share_mean;
+        let d1 = xv[1] - share_mean;
+        let d2 = xv[2] - share_mean;
+        let d3 = xv[3] - share_mean;
+        let (s, e) = two_sum(vs0, wv[0] * d0 * d0);
+        vs0 = s;
+        vc0 += e;
+        let (s, e) = two_sum(vs1, wv[1] * d1 * d1);
+        vs1 = s;
+        vc1 += e;
+        let (s, e) = two_sum(vs2, wv[2] * d2 * d2);
+        vs2 = s;
+        vc2 += e;
+        let (s, e) = two_sum(vs3, wv[3] * d3 * d3);
+        vs3 = s;
+        vc3 += e;
     }
+    let (v01, ev01) = two_sum(vs0, vs1);
+    let (v23, ev23) = two_sum(vs2, vs3);
+    let (mut v_num, eva) = two_sum(v01, v23);
+    let mut v_c = (vc0 + vc1) + (vc2 + vc3) + (ev01 + ev23) + eva;
+    for (&x, &w) in cs_raw.remainder().iter().zip(cw_raw.remainder().iter()) {
+        let d = x - share_mean;
+        let (s, e) = two_sum(v_num, w * d * d);
+        v_num = s;
+        v_c += e;
+    }
+    let share_var = ((v_num + v_c) / w_sum).max(0.0);
 
     let (first_stage_f_hom, first_stage_f_ehw) = if s_k_norm_sq > 0.0 && df_ratio_inv > 0.0 {
         let phi_k = fs_cov / s_k_norm_sq;
-        let mut ev2_s = 0.0_f64;
-        let mut ev2_c = 0.0_f64;
-        let mut sc2_s = 0.0_f64;
-        let mut sc2_c = 0.0_f64;
+        let (mut ev0, mut ev1, mut ev2, mut ev3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut ec0, mut ec1, mut ec2, mut ec3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut sc0, mut sc1, mut sc2, mut sc3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut cc0, mut cc1, mut cc2, mut cc3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
 
-        for l in 0..n_loc {
-            let skp = ws.s_k_perp[l];
-            let v_kl = x_perp[l] - phi_k * skp;
-            let el = weights_norm[l];
-            let (s, e) = two_sum(ev2_s, el * v_kl * v_kl);
+        let mut cx = tilde_x.chunks_exact(4);
+        let mut cs = tilde_s_k.chunks_exact(4);
+        for (xv, sv) in cx.by_ref().zip(cs.by_ref()) {
+            let tv0 = xv[0] - phi_k * sv[0];
+            let tv1 = xv[1] - phi_k * sv[1];
+            let tv2 = xv[2] - phi_k * sv[2];
+            let tv3 = xv[3] - phi_k * sv[3];
+
+            let (s, e) = two_sum(ev0, tv0 * tv0);
+            ev0 = s;
+            ec0 += e;
+            let (s, e) = two_sum(ev1, tv1 * tv1);
+            ev1 = s;
+            ec1 += e;
+            let (s, e) = two_sum(ev2, tv2 * tv2);
+            ev2 = s;
+            ec2 += e;
+            let (s, e) = two_sum(ev3, tv3 * tv3);
+            ev3 = s;
+            ec3 += e;
+
+            let q0 = sv[0] * tv0;
+            let q1 = sv[1] * tv1;
+            let q2 = sv[2] * tv2;
+            let q3 = sv[3] * tv3;
+            let (s, e) = two_sum(sc0, q0 * q0);
+            sc0 = s;
+            cc0 += e;
+            let (s, e) = two_sum(sc1, q1 * q1);
+            sc1 = s;
+            cc1 += e;
+            let (s, e) = two_sum(sc2, q2 * q2);
+            sc2 = s;
+            cc2 += e;
+            let (s, e) = two_sum(sc3, q3 * q3);
+            sc3 = s;
+            cc3 += e;
+        }
+        let (ev01, e_ev01) = two_sum(ev0, ev1);
+        let (ev23, e_ev23) = two_sum(ev2, ev3);
+        let (mut ev2_s, e_eva) = two_sum(ev01, ev23);
+        let mut ev2_c = (ec0 + ec1) + (ec2 + ec3) + (e_ev01 + e_ev23) + e_eva;
+
+        let (sc01, e_sc01) = two_sum(sc0, sc1);
+        let (sc23, e_sc23) = two_sum(sc2, sc3);
+        let (mut sc2_s, e_sca) = two_sum(sc01, sc23);
+        let mut sc2_c = (cc0 + cc1) + (cc2 + cc3) + (e_sc01 + e_sc23) + e_sca;
+
+        for (&xv, &sv) in cx.remainder().iter().zip(cs.remainder().iter()) {
+            let tv = xv - phi_k * sv;
+            let (s, e) = two_sum(ev2_s, tv * tv);
             ev2_s = s;
             ev2_c += e;
-            let sc = el * skp * v_kl;
-            let (s, e) = two_sum(sc2_s, sc * sc);
+            let q = sv * tv;
+            let (s, e) = two_sum(sc2_s, q * q);
             sc2_s = s;
             sc2_c += e;
         }
+
         // WLS ([aw=w]) homoskedastic first-stage F:
         //   F_{k,hom} = (L - r_W - 1) * (s_k^perp' Omega X^perp)^2 / ((v_k' Omega v_k) * (s_k^perp' Omega s_k^perp)).
         let df_loc_f = df_ratio_inv * (n_loc as f64);
@@ -443,6 +530,9 @@ fn compute_single_industry(
     };
 
     let ar_ci = if compute_ar {
+        for l in 0..n_loc {
+            ws.s_k_perp[l] = tilde_s_k[l] / sqrt_e[l];
+        }
         Some(anderson_rubin_ci_with_ws(
             weights_norm,
             &ws.s_k_perp,
@@ -473,9 +563,10 @@ fn compute_single_industry(
     })
 }
 
-/// Computes the 5x5 sample Pearson correlation matrix for GPSS Table 1 Panel B.
+/// Computes the 5x5 sample Pearson correlation matrix for GPSS Table 1 Panel B
+/// without per-column inner-loop heap allocations.
 fn compute_correlation_matrix_5x5(industries: &[IndustryRotemberg]) -> [[f64; 5]; 5] {
-    let mut rows: Vec<[f64; 5]> = Vec::new();
+    let mut rows: Vec<[f64; 5]> = Vec::with_capacity(industries.len());
     for ind in industries {
         if let Some(bk) = ind.beta_k {
             if bk.is_finite() && ind.first_stage_f_ehw.is_finite() {
@@ -499,40 +590,60 @@ fn compute_correlation_matrix_5x5(industries: &[IndustryRotemberg]) -> [[f64; 5]
         return corr;
     }
 
-    let mut means = [0.0_f64; 5];
-    for j in 0..5 {
-        let vals: Vec<f64> = rows.iter().map(|r| r[j]).collect();
-        means[j] = compensated_sum(&vals) / (n as f64);
-    }
-
-    let mut centered: [Vec<f64>; 5] = [
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-    ];
-    let mut norms = [0.0_f64; 5];
-    for j in 0..5 {
-        let mut sq = Vec::with_capacity(n);
-        for r in &rows {
-            let d = r[j] - means[j];
-            centered[j].push(d);
-            sq.push(d * d);
+    let mut mean_s = [0.0_f64; 5];
+    let mut mean_c = [0.0_f64; 5];
+    for r in &rows {
+        for j in 0..5 {
+            let (ns, e) = two_sum(mean_s[j], r[j]);
+            mean_s[j] = ns;
+            mean_c[j] += e;
         }
-        norms[j] = compensated_sum(&sq).sqrt();
     }
+    let inv_n = 1.0 / (n as f64);
+    let means = [
+        (mean_s[0] + mean_c[0]) * inv_n,
+        (mean_s[1] + mean_c[1]) * inv_n,
+        (mean_s[2] + mean_c[2]) * inv_n,
+        (mean_s[3] + mean_c[3]) * inv_n,
+        (mean_s[4] + mean_c[4]) * inv_n,
+    ];
+
+    let mut norm_s = [0.0_f64; 5];
+    let mut norm_c = [0.0_f64; 5];
+    let mut cov_s = [[0.0_f64; 5]; 5];
+    let mut cov_c = [[0.0_f64; 5]; 5];
+    for r in &rows {
+        let d = [
+            r[0] - means[0],
+            r[1] - means[1],
+            r[2] - means[2],
+            r[3] - means[3],
+            r[4] - means[4],
+        ];
+        for i in 0..5 {
+            let (ns, e) = two_sum(norm_s[i], d[i] * d[i]);
+            norm_s[i] = ns;
+            norm_c[i] += e;
+            for j in (i + 1)..5 {
+                let (cs, ce) = two_sum(cov_s[i][j], d[i] * d[j]);
+                cov_s[i][j] = cs;
+                cov_c[i][j] += ce;
+            }
+        }
+    }
+    let norms = [
+        (norm_s[0] + norm_c[0]).max(0.0).sqrt(),
+        (norm_s[1] + norm_c[1]).max(0.0).sqrt(),
+        (norm_s[2] + norm_c[2]).max(0.0).sqrt(),
+        (norm_s[3] + norm_c[3]).max(0.0).sqrt(),
+        (norm_s[4] + norm_c[4]).max(0.0).sqrt(),
+    ];
 
     for i in 0..5 {
         for j in (i + 1)..5 {
             let denom = norms[i] * norms[j];
             let r_ij = if denom > 0.0 {
-                let prod: Vec<f64> = centered[i]
-                    .iter()
-                    .zip(centered[j].iter())
-                    .map(|(&a, &b)| a * b)
-                    .collect();
-                (compensated_sum(&prod) / denom).clamp(-1.0, 1.0)
+                ((cov_s[i][j] + cov_c[i][j]) / denom).clamp(-1.0, 1.0)
             } else {
                 0.0
             };
@@ -599,8 +710,8 @@ pub(crate) fn compute_rotemberg_from_fwl(
     let n_loc = data.num_locations();
     let n_shocks = data.num_shocks();
     let e = &fwl.weights_norm;
+    let w_sum = compensated_sum(e);
     let sqrt_e: Vec<f64> = e.iter().map(|&w| w.sqrt()).collect();
-    let inv_sqrt_e: Vec<f64> = sqrt_e.iter().map(|&s| 1.0 / s).collect();
 
     let tilde_y: Vec<f64> = fwl
         .y_perp
@@ -655,7 +766,7 @@ pub(crate) fn compute_rotemberg_from_fwl(
         let mut results: Vec<Result<Vec<IndustryRotemberg>>> = Vec::with_capacity(n_threads);
         let raw_ref = &raw_cm;
         let tilde_ref = &tilde_cm;
-        let inv_sqrt_e_ref = &inv_sqrt_e;
+        let sqrt_e_ref = &sqrt_e;
         let e_ref = e;
         let ty_ref = &tilde_y;
         let tx_ref = &tilde_x;
@@ -669,7 +780,7 @@ pub(crate) fn compute_rotemberg_from_fwl(
             for start in (0..n_shocks).step_by(chunk) {
                 let end = (start + chunk).min(n_shocks);
                 handles.push(s.spawn(move || -> Result<Vec<IndustryRotemberg>> {
-                    let mut ws = RotembergWorkspace::new(n_loc);
+                    let mut ws = RotembergWorkspace::new(n_loc, compute_ar);
                     let mut local = Vec::with_capacity(end - start);
                     for k in start..end {
                         let name = names_ref.as_ref().and_then(|v| v.get(k).cloned());
@@ -681,8 +792,9 @@ pub(crate) fn compute_rotemberg_from_fwl(
                             shocks_ref[k],
                             raw_col,
                             tilde_col,
-                            inv_sqrt_e_ref,
+                            sqrt_e_ref,
                             e_ref,
+                            w_sum,
                             ty_ref,
                             tx_ref,
                             yp_ref,
@@ -714,7 +826,7 @@ pub(crate) fn compute_rotemberg_from_fwl(
         }
         merged
     } else {
-        let mut ws = RotembergWorkspace::new(n_loc);
+        let mut ws = RotembergWorkspace::new(n_loc, config.compute_industry_ar_ci);
         let mut out = Vec::with_capacity(n_shocks);
         for k in 0..n_shocks {
             let name = data.industry_names.as_ref().and_then(|v| v.get(k).cloned());
@@ -726,8 +838,9 @@ pub(crate) fn compute_rotemberg_from_fwl(
                 data.shocks[k],
                 raw_col,
                 tilde_col,
-                &inv_sqrt_e,
+                &sqrt_e,
                 e,
+                w_sum,
                 &tilde_y,
                 &tilde_x,
                 &fwl.y_perp,
@@ -744,42 +857,61 @@ pub(crate) fn compute_rotemberg_from_fwl(
         out
     };
 
-    // Aggregate summary diagnostics in canonical index order.
-    let alphas: Vec<f64> = industries.iter().map(|i| i.alpha_k).collect();
-    let alpha_sum = compensated_sum(&alphas);
-
-    let mut weighted_beta_terms = Vec::with_capacity(n_shocks);
-    let mut pos_weights = Vec::new();
-    let mut neg_weights = Vec::new();
-    let mut pos_ab = Vec::new();
-    let mut neg_ab = Vec::new();
-    let mut pos_ab_w = Vec::new();
-    let mut neg_ab_w = Vec::new();
-    let mut abs_weights = Vec::with_capacity(n_shocks);
-    let mut sq_weights = Vec::with_capacity(n_shocks);
+    // Aggregate summary diagnostics in canonical index order with streaming TwoSum accumulators.
+    let (mut alpha_s, mut alpha_c) = (0.0_f64, 0.0_f64);
+    let (mut wb_s, mut wb_c) = (0.0_f64, 0.0_f64);
+    let (mut pos_s, mut pos_c) = (0.0_f64, 0.0_f64);
+    let (mut neg_s, mut neg_c) = (0.0_f64, 0.0_f64);
+    let (mut pos_ab_s, mut pos_ab_c) = (0.0_f64, 0.0_f64);
+    let (mut pos_abw_s, mut pos_abw_c) = (0.0_f64, 0.0_f64);
+    let (mut neg_ab_s, mut neg_ab_c) = (0.0_f64, 0.0_f64);
+    let (mut neg_abw_s, mut neg_abw_c) = (0.0_f64, 0.0_f64);
+    let (mut abs_s, mut abs_c) = (0.0_f64, 0.0_f64);
+    let (mut sq_s, mut sq_c) = (0.0_f64, 0.0_f64);
     let mut negative_weight_count = 0_usize;
     let mut undefined_beta_count = 0_usize;
 
     for ind in &industries {
         let a = ind.alpha_k;
-        abs_weights.push(a.abs());
-        sq_weights.push(a * a);
+        let (ns, err) = two_sum(alpha_s, a);
+        alpha_s = ns;
+        alpha_c += err;
+        let (ns, err) = two_sum(abs_s, a.abs());
+        abs_s = ns;
+        abs_c += err;
+        let (ns, err) = two_sum(sq_s, a * a);
+        sq_s = ns;
+        sq_c += err;
         if a > 0.0 {
-            pos_weights.push(a);
+            let (ns, err) = two_sum(pos_s, a);
+            pos_s = ns;
+            pos_c += err;
         } else if a < 0.0 {
-            neg_weights.push(a);
+            let (ns, err) = two_sum(neg_s, a);
+            neg_s = ns;
+            neg_c += err;
             negative_weight_count += 1;
         }
         match ind.beta_k {
             Some(bk) => {
                 let prod = a * bk;
-                weighted_beta_terms.push(prod);
+                let (ns, err) = two_sum(wb_s, prod);
+                wb_s = ns;
+                wb_c += err;
                 if a > 0.0 {
-                    pos_ab.push(prod);
-                    pos_ab_w.push(a);
+                    let (ns, err) = two_sum(pos_ab_s, prod);
+                    pos_ab_s = ns;
+                    pos_ab_c += err;
+                    let (ns, err) = two_sum(pos_abw_s, a);
+                    pos_abw_s = ns;
+                    pos_abw_c += err;
                 } else if a < 0.0 {
-                    neg_ab.push(prod);
-                    neg_ab_w.push(a);
+                    let (ns, err) = two_sum(neg_ab_s, prod);
+                    neg_ab_s = ns;
+                    neg_ab_c += err;
+                    let (ns, err) = two_sum(neg_abw_s, a);
+                    neg_abw_s = ns;
+                    neg_abw_c += err;
                 }
             }
             None => {
@@ -788,27 +920,28 @@ pub(crate) fn compute_rotemberg_from_fwl(
         }
     }
 
-    let weighted_beta_sum = compensated_sum(&weighted_beta_terms);
+    let alpha_sum = alpha_s + alpha_c;
+    let weighted_beta_sum = wb_s + wb_c;
     let decomposition_error = (weighted_beta_sum - beta_bartik).abs();
-    let positive_weight_sum = compensated_sum(&pos_weights);
-    let negative_weight_sum = compensated_sum(&neg_weights);
-    let l1_weight_norm = compensated_sum(&abs_weights);
-    let hhi_alpha = compensated_sum(&sq_weights);
+    let positive_weight_sum = pos_s + pos_c;
+    let negative_weight_sum = neg_s + neg_c;
+    let l1_weight_norm = abs_s + abs_c;
+    let hhi_alpha = sq_s + sq_c;
     let effective_rotemberg_industries = if hhi_alpha > 0.0 {
         1.0 / hhi_alpha
     } else {
         0.0
     };
 
-    let pos_ab_w_sum = compensated_sum(&pos_ab_w);
+    let pos_ab_w_sum = pos_abw_s + pos_abw_c;
     let weighted_beta_positive = if pos_ab_w_sum > 0.0 {
-        Some(compensated_sum(&pos_ab) / pos_ab_w_sum)
+        Some((pos_ab_s + pos_ab_c) / pos_ab_w_sum)
     } else {
         None
     };
-    let neg_ab_w_sum = compensated_sum(&neg_ab_w);
+    let neg_ab_w_sum = neg_abw_s + neg_abw_c;
     let weighted_beta_negative = if neg_ab_w_sum < 0.0 {
-        Some(compensated_sum(&neg_ab) / neg_ab_w_sum)
+        Some((neg_ab_s + neg_ab_c) / neg_ab_w_sum)
     } else {
         None
     };
@@ -829,7 +962,8 @@ pub(crate) fn compute_rotemberg_from_fwl(
     let top_k_weight_sum = compensated_sum(&top_weights);
 
     let correlation_matrix = compute_correlation_matrix_5x5(&industries);
-    let mut ar_ws = RotembergWorkspace::new(n_loc);
+    let mut a_y_buf = vec![0.0; n_loc];
+    let mut a_x_buf = vec![0.0; n_loc];
     let bartik_ar_ci = anderson_rubin_ci_with_ws(
         e,
         &fwl.b_perp,
@@ -837,8 +971,8 @@ pub(crate) fn compute_rotemberg_from_fwl(
         &fwl.x_perp,
         phi_ehw,
         z_crit,
-        &mut ar_ws.a_y,
-        &mut ar_ws.a_x,
+        &mut a_y_buf,
+        &mut a_x_buf,
     );
 
     let overid = if config.compute_overid {
@@ -849,8 +983,10 @@ pub(crate) fn compute_rotemberg_from_fwl(
             &tilde_y,
             &tilde_x,
             fwl.control_rank,
+            fwl.share_sum_residual_ratio <= 1e-10,
             config,
             compute_beta_k_weighted_sd(&industries),
+            || compute_raw_and_tilde_shares_cm(data, fwl, &sqrt_e).1,
         ) {
             Ok(diag) => Some(diag),
             Err(BartikError::RankDeficient { .. })
@@ -886,18 +1022,41 @@ pub(crate) fn compute_rotemberg_from_fwl(
 
 /// Core overidentification computation operating directly on flat column-major `tilde_s_cm` (`K * L`).
 #[allow(clippy::too_many_arguments)]
-fn compute_overid_from_col_major(
+fn compute_overid_from_col_major<F: FnOnce() -> Vec<f64>>(
     n_loc: usize,
     n_shocks: usize,
     tilde_s_cm: &mut [f64],
     tilde_y: &[f64],
     tilde_x: &[f64],
     control_rank: usize,
+    share_sum_in_controls: bool,
     config: &RotembergConfig,
     beta_k_weighted_sd: f64,
+    rebuild_tilde_s: F,
 ) -> Result<OveridDiagnostics> {
-    let qr = qr_pivoted_col_major(n_loc, n_shocks, tilde_s_cm, true, None)?;
-    let r_s = qr.rank;
+    let (mut q_cm, r_s) = match qr_unpivoted_blocked_col_major(
+        n_loc,
+        n_shocks,
+        tilde_s_cm,
+        true,
+        None,
+        share_sum_in_controls,
+    )? {
+        Some(fast) => {
+            let q = fast.q_cm.ok_or(BartikError::SingularMatrix {
+                context: "overidentification missing Q factor",
+            })?;
+            (q, fast.rank)
+        }
+        None => {
+            let mut clean_cm = rebuild_tilde_s();
+            let qr = qr_pivoted_col_major(n_loc, n_shocks, &mut clean_cm, true, None)?;
+            let q = qr.q_cm.ok_or(BartikError::SingularMatrix {
+                context: "overidentification missing Q factor",
+            })?;
+            (q, qr.rank)
+        }
+    };
 
     if r_s < 2 {
         return Err(BartikError::RankDeficient {
@@ -914,10 +1073,6 @@ fn compute_overid_from_col_major(
             required: 1,
         });
     }
-
-    let q_cm = qr.q_cm.ok_or(BartikError::SingularMatrix {
-        context: "overidentification missing Q factor",
-    })?;
 
     // Compute m_y = Q_S^T tilde_y and m_x = Q_S^T tilde_x directly from flat column-major Q_S.
     let mut m_y = Vec::with_capacity(r_s);
@@ -995,73 +1150,22 @@ fn compute_overid_from_col_major(
     let sargan_p_value = chi2_sf(sargan_stat, overid_df as f64)?;
 
     // Two-step optimal GMM and Hansen J-statistic.
-    // Transpose Q_S to row-major once for contiguous outer products Sigma_m = sum_l u_l^2 q_l q_l^T.
-    let mut q_row_major = vec![0.0; n_loc * r_s];
-    transpose_tiled_into(&q_cm, r_s, n_loc, &mut q_row_major);
-
-    let sigma_ops = n_loc.saturating_mul(r_s).saturating_mul(r_s) / 2;
-    let n_threads = num_worker_threads_for_work(r_s, sigma_ops, 262_144);
-    let mut sigma_data = vec![0.0; r_s * r_s];
-    if n_threads > 1 {
-        // Partition upper-triangular rows 0..r_s into equal-area contiguous ranges so each
-        // worker writes directly into disjoint rows of `sigma_data` with zero extra buffers.
-        let total_area = r_s * (r_s + 1) / 2;
-        let target_area = total_area.div_ceil(n_threads);
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_threads);
-        let mut cur_start = 0_usize;
-        let mut acc_area = 0_usize;
-        for i in 0..r_s {
-            acc_area += r_s - i;
-            if acc_area >= target_area && ranges.len() + 1 < n_threads {
-                ranges.push((cur_start, i + 1));
-                cur_start = i + 1;
-                acc_area = 0;
-            }
+    // Scale Q_S in-place by tilde_u_2sls (eliminating 2.3 MB copy & transpose) and compute
+    // Sigma_m = W^T W directly via L1d-tiled 4x4 register-blocked SYRK.
+    for col in q_cm.chunks_exact_mut(n_loc) {
+        let mut cc = col.chunks_exact_mut(4);
+        let mut cu = tilde_u_2sls.chunks_exact(4);
+        for (dst, u) in cc.by_ref().zip(cu.by_ref()) {
+            dst[0] *= u[0];
+            dst[1] *= u[1];
+            dst[2] *= u[2];
+            dst[3] *= u[3];
         }
-        if cur_start < r_s {
-            ranges.push((cur_start, r_s));
-        }
-
-        let q_ref = &q_row_major;
-        let u_ref = &tilde_u_2sls;
-        let mut rest = sigma_data.as_mut_slice();
-        thread::scope(|s| {
-            for (i_start, i_end) in ranges {
-                let row_count = i_end - i_start;
-                let (blk, tail) = rest.split_at_mut(row_count * r_s);
-                rest = tail;
-                s.spawn(move || {
-                    for (l, &ul) in u_ref.iter().enumerate() {
-                        let u2 = ul * ul;
-                        let row = &q_ref[l * r_s..(l + 1) * r_s];
-                        for local_i in 0..row_count {
-                            let i = i_start + local_i;
-                            let u2_qi = u2 * row[i];
-                            let dst_tail = &mut blk[local_i * r_s + i..(local_i + 1) * r_s];
-                            axpy_add_4x(dst_tail, &row[i..r_s], u2_qi);
-                        }
-                    }
-                });
-            }
-        });
-    } else {
-        for (l, &ul) in tilde_u_2sls.iter().enumerate() {
-            let u2 = ul * ul;
-            let row = &q_row_major[l * r_s..(l + 1) * r_s];
-            for i in 0..r_s {
-                let u2_qi = u2 * row[i];
-                let dst_tail = &mut sigma_data[i * r_s + i..(i + 1) * r_s];
-                axpy_add_4x(dst_tail, &row[i..r_s], u2_qi);
-            }
+        for (dst, &u) in cc.into_remainder().iter_mut().zip(cu.remainder().iter()) {
+            *dst *= u;
         }
     }
-
-    for i in 0..r_s {
-        for j in 0..i {
-            sigma_data[i * r_s + j] = sigma_data[j * r_s + i];
-        }
-    }
-    let sigma_m = Matrix::new(r_s, r_s, sigma_data)?;
+    let sigma_m = syrk_upper_col_major(n_loc, r_s, &q_cm)?;
 
     // Factor Sigma_m ONCE and solve both m_x and m_y.
     let (beta_gmm2, hansen_j_stat, hansen_j_p_value) = match CholeskyFactor::factor(&sigma_m) {
@@ -1182,8 +1286,10 @@ pub fn compute_overid_diagnostics(
         &tilde_y,
         &tilde_x,
         fwl.control_rank,
+        fwl.share_sum_residual_ratio <= 1e-10,
         config,
         beta_k_weighted_sd,
+        || compute_raw_and_tilde_shares_cm(data, &fwl, &sqrt_e).1,
     )
 }
 

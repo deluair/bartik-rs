@@ -344,13 +344,33 @@ fn aggregate_vec_to_shocks(
     Ok(out)
 }
 
-/// Internal `ssaggregate` reusing a precomputed FWL projection.
+/// Internal `ssaggregate` reusing a precomputed FWL projection in a single fused pass over `S`.
 fn ssaggregate_from_fwl(data: &ShiftShareData, fwl: &FwlProjection) -> Result<ShockAggregate> {
     let k_total = data.num_shocks();
-    let s_all = data.shares.transpose_matvec(&fwl.weights_norm)?;
+    let w = &fwl.weights_norm;
+    let ey: Vec<f64> = w
+        .iter()
+        .zip(fwl.y_perp.iter())
+        .map(|(&e, &v)| e * v)
+        .collect();
+    let ex: Vec<f64> = w
+        .iter()
+        .zip(fwl.x_perp.iter())
+        .map(|(&e, &v)| e * v)
+        .collect();
+    let eb: Vec<f64> = w
+        .iter()
+        .zip(fwl.b_perp.iter())
+        .map(|(&e, &v)| e * v)
+        .collect();
+    let mut agg_all = data.shares.transpose_matvec_multi(&[w, &ey, &ex, &eb])?;
+    let st_eb = agg_all.pop().unwrap_or_default();
+    let st_ex = agg_all.pop().unwrap_or_default();
+    let st_ey = agg_all.pop().unwrap_or_default();
+    let s_all = agg_all.pop().unwrap_or_default();
 
-    let mut active_indices = Vec::new();
-    let mut s_k = Vec::new();
+    let mut active_indices = Vec::with_capacity(k_total);
+    let mut s_k = Vec::with_capacity(k_total);
     for (k, &sk) in s_all.iter().enumerate() {
         if sk > 0.0 {
             active_indices.push(k);
@@ -365,29 +385,19 @@ fn ssaggregate_from_fwl(data: &ShiftShareData, fwl: &FwlProjection) -> Result<Sh
 
     let s_sum = compensated_sum(&s_k);
     let inv_s_sum = 1.0 / s_sum;
-    let s_k_normalized: Vec<f64> = s_k.iter().map(|&sk| sk * inv_s_sum).collect();
-
-    let y_bar = aggregate_vec_to_shocks(
-        &data.shares,
-        &fwl.weights_norm,
-        &fwl.y_perp,
-        &active_indices,
-        &s_k,
-    )?;
-    let x_bar = aggregate_vec_to_shocks(
-        &data.shares,
-        &fwl.weights_norm,
-        &fwl.x_perp,
-        &active_indices,
-        &s_k,
-    )?;
-    let b_bar = aggregate_vec_to_shocks(
-        &data.shares,
-        &fwl.weights_norm,
-        &fwl.b_perp,
-        &active_indices,
-        &s_k,
-    )?;
+    let k_act = active_indices.len();
+    let mut s_k_normalized = Vec::with_capacity(k_act);
+    let mut y_bar = Vec::with_capacity(k_act);
+    let mut x_bar = Vec::with_capacity(k_act);
+    let mut b_bar = Vec::with_capacity(k_act);
+    for (pos, &k) in active_indices.iter().enumerate() {
+        let sk = s_k[pos];
+        let inv_sk = 1.0 / sk;
+        s_k_normalized.push(sk * inv_s_sum);
+        y_bar.push(st_ey[k] * inv_sk);
+        x_bar.push(st_ex[k] * inv_sk);
+        b_bar.push(st_eb[k] * inv_sk);
+    }
 
     let mut share_sum_min = f64::INFINITY;
     let mut share_sum_max = f64::NEG_INFINITY;
@@ -423,17 +433,23 @@ fn effective_sample_size_from_active(
     shock_clusters: Option<&[usize]>,
 ) -> EffectiveSampleSize {
     let k_active = active_indices.len();
-    let sq_s: Vec<f64> = s_k_normalized.iter().map(|&s| s * s).collect();
-    let hhi_shock = compensated_sum(&sq_s);
+    let mut hhi_s = 0.0_f64;
+    let mut hhi_c = 0.0_f64;
+    let mut max_shock_share = 0.0_f64;
+    for &s in s_k_normalized {
+        if s > max_shock_share {
+            max_shock_share = s;
+        }
+        let (ns, err) = two_sum(hhi_s, s * s);
+        hhi_s = ns;
+        hhi_c += err;
+    }
+    let hhi_shock = hhi_s + hhi_c;
     let n_eff_shock = if hhi_shock > 0.0 {
         1.0 / hhi_shock
     } else {
         0.0
     };
-    let max_shock_share = s_k_normalized
-        .iter()
-        .copied()
-        .fold(0.0_f64, |acc, v| acc.max(v));
 
     match shock_clusters {
         Some(sc) => {
@@ -792,24 +808,31 @@ pub(crate) fn estimate_bhj_from_fwl(
     let between_cluster_r2 = match data.shock_clusters.as_deref() {
         Some(sc) => {
             if weighted_var > 0.0 {
-                let mut c_num: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-                let mut c_wt: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+                let mut clusters: BTreeMap<usize, [(f64, f64); 2]> = BTreeMap::new();
                 for (pos, &orig_k) in aggregate.active_indices.iter().enumerate() {
                     let cid = sc[orig_k];
                     let sw = aggregate.s_k_normalized[pos];
-                    c_num.entry(cid).or_default().push(sw * g_active[pos]);
-                    c_wt.entry(cid).or_default().push(sw);
+                    let entry = clusters.entry(cid).or_insert([(0.0, 0.0), (0.0, 0.0)]);
+                    let (ns, e) = two_sum(entry[0].0, sw * g_active[pos]);
+                    entry[0].0 = ns;
+                    entry[0].1 += e;
+                    let (ws, we) = two_sum(entry[1].0, sw);
+                    entry[1].0 = ws;
+                    entry[1].1 += we;
                 }
-                let mut between_terms = Vec::with_capacity(c_wt.len());
-                for (cid, w_list) in &c_wt {
-                    let sw_c = compensated_sum(w_list);
+                let mut bv_s = 0.0_f64;
+                let mut bv_c = 0.0_f64;
+                for acc in clusters.values() {
+                    let sw_c = acc[1].0 + acc[1].1;
                     if sw_c > 0.0 {
-                        let g_c = compensated_sum(&c_num[cid]) / sw_c;
+                        let g_c = (acc[0].0 + acc[0].1) / sw_c;
                         let diff = g_c - weighted_mean;
-                        between_terms.push(sw_c * diff * diff);
+                        let (ns, e) = two_sum(bv_s, sw_c * diff * diff);
+                        bv_s = ns;
+                        bv_c += e;
                     }
                 }
-                let between_var = compensated_sum(&between_terms);
+                let between_var = bv_s + bv_c;
                 Some((between_var / weighted_var).clamp(0.0, 1.0))
             } else {
                 Some(0.0)

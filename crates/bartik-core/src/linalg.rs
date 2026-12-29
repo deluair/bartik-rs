@@ -17,6 +17,887 @@ pub(crate) const PARALLEL_WORK_THRESHOLD: usize = 16_384;
 /// Cache block size for tiled matrix transposes.
 const TRANSPOSE_TILE: usize = 32;
 
+/// Panel block width for blocked Householder QR (`dgeqrf`/`dlaqps`) and compact WY `build_q`.
+const QR_BLOCK_SIZE: usize = 24;
+
+/// Cache block width for right-looking blocked Cholesky factorization.
+const CHOL_BLOCK_SIZE: usize = 24;
+
+/// Row-axis cache tile size for column-major `W^T W` symmetric rank-`k` updates.
+const SYRK_L_TILE: usize = 256;
+
+/// Reusable scratch buffers for blocked Householder QR and compact WY updates.
+struct QrWorkspace {
+    f_buf: Vec<f64>,
+    vv: Vec<f64>,
+    v_pack: Vec<f64>,
+    t_mat: Vec<f64>,
+    z_buf: Vec<f64>,
+    u_buf: Vec<f64>,
+    w_buf: Vec<f64>,
+}
+
+impl QrWorkspace {
+    fn new(m: usize, n: usize, nb: usize) -> Self {
+        Self {
+            f_buf: vec![0.0; nb * n],
+            vv: vec![0.0; nb],
+            v_pack: vec![0.0; nb * m],
+            t_mat: vec![0.0; nb * nb],
+            z_buf: vec![0.0; nb],
+            u_buf: vec![0.0; nb * 4],
+            w_buf: vec![0.0; nb * 4],
+        }
+    }
+}
+
+/// 4-column batched dot product against a shared vector `v`:
+/// writes `scale * (cm[j]^T v)` for `j in col_start..col_end` into `out`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn gemv_t_4cols(
+    cm: &[f64],
+    m: usize,
+    row_start: usize,
+    col_start: usize,
+    col_end: usize,
+    v: &[f64],
+    out: &mut [f64],
+    scale: f64,
+) {
+    let len = m - row_start;
+    let mut j = col_start;
+    while j + 4 <= col_end {
+        let c0 = &cm[j * m + row_start..(j + 1) * m];
+        let c1 = &cm[(j + 1) * m + row_start..(j + 2) * m];
+        let c2 = &cm[(j + 2) * m + row_start..(j + 3) * m];
+        let c3 = &cm[(j + 3) * m + row_start..(j + 4) * m];
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+        let (mut t0, mut t1, mut t2, mut t3) = (0.0, 0.0, 0.0, 0.0);
+        let mut i = 0;
+        while i + 2 <= len {
+            let v0 = v[i];
+            let v1 = v[i + 1];
+            s0 += c0[i] * v0;
+            t0 += c0[i + 1] * v1;
+            s1 += c1[i] * v0;
+            t1 += c1[i + 1] * v1;
+            s2 += c2[i] * v0;
+            t2 += c2[i + 1] * v1;
+            s3 += c3[i] * v0;
+            t3 += c3[i + 1] * v1;
+            i += 2;
+        }
+        if i < len {
+            let v0 = v[i];
+            s0 += c0[i] * v0;
+            s1 += c1[i] * v0;
+            s2 += c2[i] * v0;
+            s3 += c3[i] * v0;
+        }
+        out[j - col_start] = scale * (s0 + t0);
+        out[j + 1 - col_start] = scale * (s1 + t1);
+        out[j + 2 - col_start] = scale * (s2 + t2);
+        out[j + 3 - col_start] = scale * (s3 + t3);
+        j += 4;
+    }
+    while j < col_end {
+        out[j - col_start] = scale * dot_4x(&cm[j * m + row_start..(j + 1) * m], v);
+        j += 1;
+    }
+}
+
+/// Applies WY rank-`jb` update `A[k..m, ..] -= V[0..jb] * F[0..jb, ..]` to a column-major block.
+#[allow(clippy::too_many_arguments)]
+fn apply_wy_update(
+    a_blk: &mut [f64],
+    m: usize,
+    k: usize,
+    n_cols: usize,
+    h_vecs: &[f64],
+    h_off: &[usize],
+    jb: usize,
+    f_buf: &[f64],
+    f_stride: usize,
+    f_col_base: usize,
+) {
+    let mut j = 0;
+    while j + 4 <= n_cols {
+        let (a01, a23) = a_blk[j * m..(j + 4) * m].split_at_mut(2 * m);
+        let (a0, a1) = a01.split_at_mut(m);
+        let (a2, a3) = a23.split_at_mut(m);
+        let fj = f_col_base + j;
+        let mut t = 0;
+        while t + 4 <= jb {
+            let v0 = &h_vecs[h_off[k + t]..h_off[k + t] + (m - k - t)];
+            let v1 = &h_vecs[h_off[k + t + 1]..h_off[k + t + 1] + (m - k - t - 1)];
+            let v2 = &h_vecs[h_off[k + t + 2]..h_off[k + t + 2] + (m - k - t - 2)];
+            let v3 = &h_vecs[h_off[k + t + 3]..h_off[k + t + 3] + (m - k - t - 3)];
+            let r_base = k + t + 3;
+            let (f00, f01, f02, f03) = (
+                f_buf[t * f_stride + fj],
+                f_buf[t * f_stride + fj + 1],
+                f_buf[t * f_stride + fj + 2],
+                f_buf[t * f_stride + fj + 3],
+            );
+            let (f10, f11, f12, f13) = (
+                f_buf[(t + 1) * f_stride + fj],
+                f_buf[(t + 1) * f_stride + fj + 1],
+                f_buf[(t + 1) * f_stride + fj + 2],
+                f_buf[(t + 1) * f_stride + fj + 3],
+            );
+            let (f20, f21, f22, f23) = (
+                f_buf[(t + 2) * f_stride + fj],
+                f_buf[(t + 2) * f_stride + fj + 1],
+                f_buf[(t + 2) * f_stride + fj + 2],
+                f_buf[(t + 2) * f_stride + fj + 3],
+            );
+            let (f30, f31, f32, f33) = (
+                f_buf[(t + 3) * f_stride + fj],
+                f_buf[(t + 3) * f_stride + fj + 1],
+                f_buf[(t + 3) * f_stride + fj + 2],
+                f_buf[(t + 3) * f_stride + fj + 3],
+            );
+            for rr in (k + t)..r_base {
+                let d0 = v0[rr - (k + t)];
+                a0[rr] -= d0 * f00;
+                a1[rr] -= d0 * f01;
+                a2[rr] -= d0 * f02;
+                a3[rr] -= d0 * f03;
+                if rr > k + t {
+                    let d1 = v1[rr - (k + t + 1)];
+                    a0[rr] -= d1 * f10;
+                    a1[rr] -= d1 * f11;
+                    a2[rr] -= d1 * f12;
+                    a3[rr] -= d1 * f13;
+                }
+                if rr >= k + t + 2 {
+                    let d2 = v2[rr - (k + t + 2)];
+                    a0[rr] -= d2 * f20;
+                    a1[rr] -= d2 * f21;
+                    a2[rr] -= d2 * f22;
+                    a3[rr] -= d2 * f23;
+                }
+            }
+            let body = m - r_base;
+            let sv0 = &v0[3..3 + body];
+            let sv1 = &v1[2..2 + body];
+            let sv2 = &v2[1..1 + body];
+            let sv3 = &v3[..body];
+            let da0 = &mut a0[r_base..m];
+            let da1 = &mut a1[r_base..m];
+            let da2 = &mut a2[r_base..m];
+            let da3 = &mut a3[r_base..m];
+            for i in 0..body {
+                let x0 = sv0[i];
+                let x1 = sv1[i];
+                let x2 = sv2[i];
+                let x3 = sv3[i];
+                da0[i] -= x0 * f00 + x1 * f10 + x2 * f20 + x3 * f30;
+                da1[i] -= x0 * f01 + x1 * f11 + x2 * f21 + x3 * f31;
+                da2[i] -= x0 * f02 + x1 * f12 + x2 * f22 + x3 * f32;
+                da3[i] -= x0 * f03 + x1 * f13 + x2 * f23 + x3 * f33;
+            }
+            t += 4;
+        }
+        while t < jb {
+            let v = &h_vecs[h_off[k + t]..h_off[k + t] + (m - k - t)];
+            let ft = &f_buf[t * f_stride + fj..t * f_stride + fj + 4];
+            axpy_sub_4x(&mut a0[k + t..m], v, ft[0]);
+            axpy_sub_4x(&mut a1[k + t..m], v, ft[1]);
+            axpy_sub_4x(&mut a2[k + t..m], v, ft[2]);
+            axpy_sub_4x(&mut a3[k + t..m], v, ft[3]);
+            t += 1;
+        }
+        j += 4;
+    }
+    while j < n_cols {
+        let a = &mut a_blk[j * m..(j + 1) * m];
+        let fj = f_col_base + j;
+        for t in 0..jb {
+            let v = &h_vecs[h_off[k + t]..h_off[k + t] + (m - k - t)];
+            axpy_sub_4x(&mut a[k + t..m], v, f_buf[t * f_stride + fj]);
+        }
+        j += 1;
+    }
+}
+
+/// 4x4 register-blocked inner-product update `acc += V_4^T * A_4` over equal-length slices,
+/// using `chunks_exact(2)` so LLVM eliminates bounds checks and emits packed SSE2/AVX2/NEON ops.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accumulate_4x4_vt_a(
+    sv0: &[f64],
+    sv1: &[f64],
+    sv2: &[f64],
+    sv3: &[f64],
+    sc0: &[f64],
+    sc1: &[f64],
+    sc2: &[f64],
+    sc3: &[f64],
+    acc: &mut [[f64; 4]; 4],
+) {
+    let mut i0 = sv0.chunks_exact(2);
+    let mut i1 = sv1.chunks_exact(2);
+    let mut i2 = sv2.chunks_exact(2);
+    let mut i3 = sv3.chunks_exact(2);
+    let mut j0 = sc0.chunks_exact(2);
+    let mut j1 = sc1.chunks_exact(2);
+    let mut j2 = sc2.chunks_exact(2);
+    let mut j3 = sc3.chunks_exact(2);
+    let mut b = [[0.0_f64; 4]; 4];
+    for (((((((x0, x1), x2), x3), q0), q1), q2), q3) in i0
+        .by_ref()
+        .zip(i1.by_ref())
+        .zip(i2.by_ref())
+        .zip(i3.by_ref())
+        .zip(j0.by_ref())
+        .zip(j1.by_ref())
+        .zip(j2.by_ref())
+        .zip(j3.by_ref())
+    {
+        let (ax0, ax1, ax2, ax3) = (x0[0], x1[0], x2[0], x3[0]);
+        let (aq0, aq1, aq2, aq3) = (q0[0], q1[0], q2[0], q3[0]);
+        acc[0][0] += ax0 * aq0;
+        acc[0][1] += ax0 * aq1;
+        acc[0][2] += ax0 * aq2;
+        acc[0][3] += ax0 * aq3;
+        acc[1][0] += ax1 * aq0;
+        acc[1][1] += ax1 * aq1;
+        acc[1][2] += ax1 * aq2;
+        acc[1][3] += ax1 * aq3;
+        acc[2][0] += ax2 * aq0;
+        acc[2][1] += ax2 * aq1;
+        acc[2][2] += ax2 * aq2;
+        acc[2][3] += ax2 * aq3;
+        acc[3][0] += ax3 * aq0;
+        acc[3][1] += ax3 * aq1;
+        acc[3][2] += ax3 * aq2;
+        acc[3][3] += ax3 * aq3;
+
+        let (bx0, bx1, bx2, bx3) = (x0[1], x1[1], x2[1], x3[1]);
+        let (bq0, bq1, bq2, bq3) = (q0[1], q1[1], q2[1], q3[1]);
+        b[0][0] += bx0 * bq0;
+        b[0][1] += bx0 * bq1;
+        b[0][2] += bx0 * bq2;
+        b[0][3] += bx0 * bq3;
+        b[1][0] += bx1 * bq0;
+        b[1][1] += bx1 * bq1;
+        b[1][2] += bx1 * bq2;
+        b[1][3] += bx1 * bq3;
+        b[2][0] += bx2 * bq0;
+        b[2][1] += bx2 * bq1;
+        b[2][2] += bx2 * bq2;
+        b[2][3] += bx2 * bq3;
+        b[3][0] += bx3 * bq0;
+        b[3][1] += bx3 * bq1;
+        b[3][2] += bx3 * bq2;
+        b[3][3] += bx3 * bq3;
+    }
+    for r in 0..4 {
+        for c in 0..4 {
+            acc[r][c] += b[r][c];
+        }
+    }
+    if let (
+        Some(&x0),
+        Some(&x1),
+        Some(&x2),
+        Some(&x3),
+        Some(&q0),
+        Some(&q1),
+        Some(&q2),
+        Some(&q3),
+    ) = (
+        i0.remainder().first(),
+        i1.remainder().first(),
+        i2.remainder().first(),
+        i3.remainder().first(),
+        j0.remainder().first(),
+        j1.remainder().first(),
+        j2.remainder().first(),
+        j3.remainder().first(),
+    ) {
+        acc[0][0] += x0 * q0;
+        acc[0][1] += x0 * q1;
+        acc[0][2] += x0 * q2;
+        acc[0][3] += x0 * q3;
+        acc[1][0] += x1 * q0;
+        acc[1][1] += x1 * q1;
+        acc[1][2] += x1 * q2;
+        acc[1][3] += x1 * q3;
+        acc[2][0] += x2 * q0;
+        acc[2][1] += x2 * q1;
+        acc[2][2] += x2 * q2;
+        acc[2][3] += x2 * q3;
+        acc[3][0] += x3 * q0;
+        acc[3][1] += x3 * q1;
+        acc[3][2] += x3 * q2;
+        acc[3][3] += x3 * q3;
+    }
+}
+
+/// 4x4 register-blocked rank-4 update `A_4 -= V_4 * W_4` over equal-length slices with zero
+/// inner-loop bounds checks via `zip` + `chunks_exact(2)` and per-column paired accumulation.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn apply_4x4_vw_sub(
+    da0: &mut [f64],
+    da1: &mut [f64],
+    da2: &mut [f64],
+    da3: &mut [f64],
+    sv0: &[f64],
+    sv1: &[f64],
+    sv2: &[f64],
+    sv3: &[f64],
+    w0: [f64; 4],
+    w1: [f64; 4],
+    w2: [f64; 4],
+    w3: [f64; 4],
+) {
+    let n = da0.len();
+    assert_eq!(da1.len(), n);
+    assert_eq!(da2.len(), n);
+    assert_eq!(da3.len(), n);
+    assert_eq!(sv0.len(), n);
+    assert_eq!(sv1.len(), n);
+    assert_eq!(sv2.len(), n);
+    assert_eq!(sv3.len(), n);
+    let mut d0 = da0.chunks_exact_mut(2);
+    let mut d1 = da1.chunks_exact_mut(2);
+    let mut d2 = da2.chunks_exact_mut(2);
+    let mut d3 = da3.chunks_exact_mut(2);
+    let mut i0 = sv0.chunks_exact(2);
+    let mut i1 = sv1.chunks_exact(2);
+    let mut i2 = sv2.chunks_exact(2);
+    let mut i3 = sv3.chunks_exact(2);
+    for (((((((a0, a1), a2), a3), x0), x1), x2), x3) in d0
+        .by_ref()
+        .zip(d1.by_ref())
+        .zip(d2.by_ref())
+        .zip(d3.by_ref())
+        .zip(i0.by_ref())
+        .zip(i1.by_ref())
+        .zip(i2.by_ref())
+        .zip(i3.by_ref())
+    {
+        let p00 = x0[0] * w0[0] + x1[0] * w1[0];
+        let p01 = x0[1] * w0[0] + x1[1] * w1[0];
+        let q00 = x2[0] * w2[0] + x3[0] * w3[0];
+        let q01 = x2[1] * w2[0] + x3[1] * w3[0];
+        a0[0] -= p00 + q00;
+        a0[1] -= p01 + q01;
+
+        let p10 = x0[0] * w0[1] + x1[0] * w1[1];
+        let p11 = x0[1] * w0[1] + x1[1] * w1[1];
+        let q10 = x2[0] * w2[1] + x3[0] * w3[1];
+        let q11 = x2[1] * w2[1] + x3[1] * w3[1];
+        a1[0] -= p10 + q10;
+        a1[1] -= p11 + q11;
+
+        let p20 = x0[0] * w0[2] + x1[0] * w1[2];
+        let p21 = x0[1] * w0[2] + x1[1] * w1[2];
+        let q20 = x2[0] * w2[2] + x3[0] * w3[2];
+        let q21 = x2[1] * w2[2] + x3[1] * w3[2];
+        a2[0] -= p20 + q20;
+        a2[1] -= p21 + q21;
+
+        let p30 = x0[0] * w0[3] + x1[0] * w1[3];
+        let p31 = x0[1] * w0[3] + x1[1] * w1[3];
+        let q30 = x2[0] * w2[3] + x3[0] * w3[3];
+        let q31 = x2[1] * w2[3] + x3[1] * w3[3];
+        a3[0] -= p30 + q30;
+        a3[1] -= p31 + q31;
+    }
+    if let (Some(a0), Some(a1), Some(a2), Some(a3), Some(&x0), Some(&x1), Some(&x2), Some(&x3)) = (
+        d0.into_remainder().first_mut(),
+        d1.into_remainder().first_mut(),
+        d2.into_remainder().first_mut(),
+        d3.into_remainder().first_mut(),
+        i0.remainder().first(),
+        i1.remainder().first(),
+        i2.remainder().first(),
+        i3.remainder().first(),
+    ) {
+        *a0 -= (x0 * w0[0] + x1 * w1[0]) + (x2 * w2[0] + x3 * w3[0]);
+        *a1 -= x0 * w0[1] + x1 * w1[1] + x2 * w2[1] + x3 * w3[1];
+        *a2 -= x0 * w0[2] + x1 * w1[2] + x2 * w2[2] + x3 * w3[2];
+        *a3 -= x0 * w0[3] + x1 * w1[3] + x2 * w2[3] + x3 * w3[3];
+    }
+}
+
+/// Applies compact WY block reflector `I - V T^T V^T` (if `USE_T_TRANSPOSE`) or
+/// `I - V T V^T` (otherwise) from the left to column-major `a_blk` (`m x nc`), rows `b_start..m`,
+/// reusing caller-supplied `u` and `w` (each length `>= jb * 4`).
+#[allow(clippy::too_many_arguments)]
+fn apply_compact_wy_left<const USE_T_TRANSPOSE: bool>(
+    v_pack: &[f64],
+    m_rem: usize,
+    jb: usize,
+    tm: &[f64],
+    a_blk: &mut [f64],
+    m: usize,
+    b_start: usize,
+    u: &mut [f64],
+    w: &mut [f64],
+) {
+    assert_eq!(v_pack.len(), jb * m_rem);
+    assert_eq!(tm.len(), jb * jb);
+    assert!(u.len() >= jb * 4 && w.len() >= jb * 4);
+    let u = &mut u[..jb * 4];
+    let w = &mut w[..jb * 4];
+    let nc = a_blk.len() / m;
+    let mut j = 0;
+    while j + 4 <= nc {
+        // 1. U = V^T * A_4 (4x4 register-blocked, reads each A column once per 4 reflectors).
+        {
+            let c0 = &a_blk[j * m + b_start..(j + 1) * m];
+            let c1 = &a_blk[(j + 1) * m + b_start..(j + 2) * m];
+            let c2 = &a_blk[(j + 2) * m + b_start..(j + 3) * m];
+            let c3 = &a_blk[(j + 3) * m + b_start..(j + 4) * m];
+            let mut t = 0;
+            while t + 4 <= jb {
+                let t3 = t + 3;
+                let v0 = &v_pack[t * m_rem..(t + 1) * m_rem];
+                let v1 = &v_pack[(t + 1) * m_rem..(t + 2) * m_rem];
+                let v2 = &v_pack[(t + 2) * m_rem..(t + 3) * m_rem];
+                let v3 = &v_pack[(t + 3) * m_rem..(t + 4) * m_rem];
+                let mut acc = [[0.0_f64; 4]; 4];
+                for rr in t..t3 {
+                    let q0 = c0[rr];
+                    let q1 = c1[rr];
+                    let q2 = c2[rr];
+                    let q3 = c3[rr];
+                    let x0 = v0[rr];
+                    acc[0][0] += x0 * q0;
+                    acc[0][1] += x0 * q1;
+                    acc[0][2] += x0 * q2;
+                    acc[0][3] += x0 * q3;
+                    if rr > t {
+                        let x1 = v1[rr];
+                        acc[1][0] += x1 * q0;
+                        acc[1][1] += x1 * q1;
+                        acc[1][2] += x1 * q2;
+                        acc[1][3] += x1 * q3;
+                    }
+                    if rr >= t + 2 {
+                        let x2 = v2[rr];
+                        acc[2][0] += x2 * q0;
+                        acc[2][1] += x2 * q1;
+                        acc[2][2] += x2 * q2;
+                        acc[2][3] += x2 * q3;
+                    }
+                }
+                accumulate_4x4_vt_a(
+                    &v0[t3..m_rem],
+                    &v1[t3..m_rem],
+                    &v2[t3..m_rem],
+                    &v3[t3..m_rem],
+                    &c0[t3..m_rem],
+                    &c1[t3..m_rem],
+                    &c2[t3..m_rem],
+                    &c3[t3..m_rem],
+                    &mut acc,
+                );
+                for (r, row) in acc.iter().enumerate() {
+                    let u_row = &mut u[(t + r) * 4..(t + r) * 4 + 4];
+                    u_row.copy_from_slice(row);
+                }
+                t += 4;
+            }
+            while t < jb {
+                let vt = &v_pack[t * m_rem + t..(t + 1) * m_rem];
+                let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+                for ((((&vi, &q0), &q1), &q2), &q3) in vt
+                    .iter()
+                    .zip(&c0[t..m_rem])
+                    .zip(&c1[t..m_rem])
+                    .zip(&c2[t..m_rem])
+                    .zip(&c3[t..m_rem])
+                {
+                    s0 += vi * q0;
+                    s1 += vi * q1;
+                    s2 += vi * q2;
+                    s3 += vi * q3;
+                }
+                u[t * 4..t * 4 + 4].copy_from_slice(&[s0, s1, s2, s3]);
+                t += 1;
+            }
+        }
+        // 2. W = T^T * U (or T * U).
+        if USE_T_TRANSPOSE {
+            for i in 0..jb {
+                let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+                for p in 0..=i {
+                    let tpi = tm[p * jb + i];
+                    let up = &u[p * 4..p * 4 + 4];
+                    s0 += tpi * up[0];
+                    s1 += tpi * up[1];
+                    s2 += tpi * up[2];
+                    s3 += tpi * up[3];
+                }
+                w[i * 4..i * 4 + 4].copy_from_slice(&[s0, s1, s2, s3]);
+            }
+        } else {
+            for i in 0..jb {
+                let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+                for p in i..jb {
+                    let tip = tm[i * jb + p];
+                    let up = &u[p * 4..p * 4 + 4];
+                    s0 += tip * up[0];
+                    s1 += tip * up[1];
+                    s2 += tip * up[2];
+                    s3 += tip * up[3];
+                }
+                w[i * 4..i * 4 + 4].copy_from_slice(&[s0, s1, s2, s3]);
+            }
+        }
+        // 3. A_4 -= V * W (4x4 register-blocked, zero inner-loop bounds checks).
+        let (a01, a23) = a_blk[j * m..(j + 4) * m].split_at_mut(2 * m);
+        let (a0, a1) = a01.split_at_mut(m);
+        let (a2, a3) = a23.split_at_mut(m);
+        let mut t = 0;
+        while t + 4 <= jb {
+            let t3 = t + 3;
+            let v0 = &v_pack[t * m_rem..(t + 1) * m_rem];
+            let v1 = &v_pack[(t + 1) * m_rem..(t + 2) * m_rem];
+            let v2 = &v_pack[(t + 2) * m_rem..(t + 3) * m_rem];
+            let v3 = &v_pack[(t + 3) * m_rem..(t + 4) * m_rem];
+            let wt = &w[t * 4..(t + 4) * 4];
+            let w0 = [wt[0], wt[1], wt[2], wt[3]];
+            let w1 = [wt[4], wt[5], wt[6], wt[7]];
+            let w2 = [wt[8], wt[9], wt[10], wt[11]];
+            let w3 = [wt[12], wt[13], wt[14], wt[15]];
+            for rr in t..t3 {
+                let d0 = v0[rr];
+                a0[b_start + rr] -= d0 * w0[0];
+                a1[b_start + rr] -= d0 * w0[1];
+                a2[b_start + rr] -= d0 * w0[2];
+                a3[b_start + rr] -= d0 * w0[3];
+                if rr > t {
+                    let d1 = v1[rr];
+                    a0[b_start + rr] -= d1 * w1[0];
+                    a1[b_start + rr] -= d1 * w1[1];
+                    a2[b_start + rr] -= d1 * w1[2];
+                    a3[b_start + rr] -= d1 * w1[3];
+                }
+                if rr >= t + 2 {
+                    let d2 = v2[rr];
+                    a0[b_start + rr] -= d2 * w2[0];
+                    a1[b_start + rr] -= d2 * w2[1];
+                    a2[b_start + rr] -= d2 * w2[2];
+                    a3[b_start + rr] -= d2 * w2[3];
+                }
+            }
+            apply_4x4_vw_sub(
+                &mut a0[b_start + t3..m],
+                &mut a1[b_start + t3..m],
+                &mut a2[b_start + t3..m],
+                &mut a3[b_start + t3..m],
+                &v0[t3..m_rem],
+                &v1[t3..m_rem],
+                &v2[t3..m_rem],
+                &v3[t3..m_rem],
+                w0,
+                w1,
+                w2,
+                w3,
+            );
+            t += 4;
+        }
+        while t < jb {
+            let vt = &v_pack[t * m_rem + t..(t + 1) * m_rem];
+            let wt = &w[t * 4..t * 4 + 4];
+            axpy_sub_4x(&mut a0[b_start + t..m], vt, wt[0]);
+            axpy_sub_4x(&mut a1[b_start + t..m], vt, wt[1]);
+            axpy_sub_4x(&mut a2[b_start + t..m], vt, wt[2]);
+            axpy_sub_4x(&mut a3[b_start + t..m], vt, wt[3]);
+            t += 1;
+        }
+        j += 4;
+    }
+    while j < nc {
+        let c = &mut a_blk[j * m + b_start..(j + 1) * m];
+        for t in 0..jb {
+            u[t] = dot_4x(&v_pack[t * m_rem + t..(t + 1) * m_rem], &c[t..m_rem]);
+        }
+        if USE_T_TRANSPOSE {
+            for i in 0..jb {
+                let mut s = 0.0;
+                for p in 0..=i {
+                    s += tm[p * jb + i] * u[p];
+                }
+                w[i] = s;
+            }
+        } else {
+            for i in 0..jb {
+                let mut s = 0.0;
+                for p in i..jb {
+                    s += tm[i * jb + p] * u[p];
+                }
+                w[i] = s;
+            }
+        }
+        for t in 0..jb {
+            axpy_sub_4x(
+                &mut c[t..m_rem],
+                &v_pack[t * m_rem + t..(t + 1) * m_rem],
+                w[t],
+            );
+        }
+        j += 1;
+    }
+}
+
+/// Applies compact WY block reflector `I - V T^T V^T` to a single vector `rhs[b_start..m]`.
+#[allow(clippy::too_many_arguments)]
+fn apply_compact_wy_left_vec(
+    v_pack: &[f64],
+    m_rem: usize,
+    jb: usize,
+    tm: &[f64],
+    rhs: &mut [f64],
+    b_start: usize,
+    u: &mut [f64],
+    w: &mut [f64],
+) {
+    let tail = &mut rhs[b_start..];
+    for t in 0..jb {
+        u[t] = dot_4x(&v_pack[t * m_rem + t..(t + 1) * m_rem], &tail[t..m_rem]);
+    }
+    for i in 0..jb {
+        let mut s = 0.0;
+        for p in 0..=i {
+            s += tm[p * jb + i] * u[p];
+        }
+        w[i] = s;
+    }
+    for t in 0..jb {
+        axpy_sub_4x(
+            &mut tail[t..m_rem],
+            &v_pack[t * m_rem + t..(t + 1) * m_rem],
+            w[t],
+        );
+    }
+}
+
+/// Builds thin orthonormal `Q` (`rank * m`, column-major) from packed Householder reflectors
+/// via reverse compact-WY panel accumulation (`Q_panel = I - V T V^T`) in parallel across columns.
+fn build_q_compact_wy(
+    m: usize,
+    rank: usize,
+    h_vecs: &[f64],
+    h_offsets: &[usize],
+    h_betas: &[f64],
+    nb: usize,
+    ws: &mut QrWorkspace,
+) -> Vec<f64> {
+    let mut q_buf = vec![0.0; rank * m];
+    if rank == 0 {
+        return q_buf;
+    }
+    for j in 0..rank {
+        q_buf[j * m + j] = 1.0;
+    }
+
+    let mut b_end = rank;
+    while b_end > 0 {
+        let b_start = b_end.saturating_sub(nb);
+        let jb = b_end - b_start;
+        let m_rem = m - b_start;
+        let v_pack = &mut ws.v_pack[..jb * m_rem];
+        let t_mat = &mut ws.t_mat[..jb * jb];
+        v_pack.fill(0.0);
+        t_mat.fill(0.0);
+
+        for s in 0..jb {
+            let step = b_start + s;
+            let off = h_offsets[step];
+            let src = &h_vecs[off..off + (m - step)];
+            v_pack[s * m_rem + s..s * m_rem + m_rem].copy_from_slice(src);
+            let bj = h_betas[step];
+            t_mat[s * jb + s] = bj;
+            if s > 0 && bj > 0.0 {
+                let vs = &v_pack[s * m_rem + s..(s + 1) * m_rem];
+                for i in 0..s {
+                    ws.z_buf[i] = -bj * dot_4x(&v_pack[i * m_rem + s..(i + 1) * m_rem], vs);
+                }
+                for i in 0..s {
+                    let mut sum = 0.0;
+                    for p in i..s {
+                        sum += t_mat[i * jb + p] * ws.z_buf[p];
+                    }
+                    t_mat[i * jb + s] = sum;
+                }
+            }
+        }
+
+        let n_cols = rank - b_start;
+        let q_ops = n_cols.saturating_mul(m_rem).saturating_mul(jb);
+        let n_threads = num_worker_threads_for_work(n_cols / 4, q_ops, 32_768);
+        let cols_slice = &mut q_buf[b_start * m..];
+        let vp_ref: &[f64] = v_pack;
+        let tm_ref: &[f64] = t_mat;
+
+        if n_threads > 1 && n_cols >= 16 {
+            let chunk = (n_cols.div_ceil(n_threads) + 3) & !3;
+            thread::scope(|sc| {
+                for blk in cols_slice.chunks_mut(chunk * m) {
+                    sc.spawn(move || {
+                        let mut u_loc = vec![0.0; jb * 4];
+                        let mut w_loc = vec![0.0; jb * 4];
+                        apply_compact_wy_left::<false>(
+                            vp_ref, m_rem, jb, tm_ref, blk, m, b_start, &mut u_loc, &mut w_loc,
+                        );
+                    });
+                }
+            });
+        } else {
+            apply_compact_wy_left::<false>(
+                vp_ref,
+                m_rem,
+                jb,
+                tm_ref,
+                cols_slice,
+                m,
+                b_start,
+                &mut ws.u_buf[..jb * 4],
+                &mut ws.w_buf[..jb * 4],
+            );
+        }
+
+        b_end = b_start;
+    }
+    q_buf
+}
+
+/// Computes symmetric matrix `C = W^T W` (`n x n`, row-major) directly from flat column-major
+/// `w_cm` (`n * m`) using L1d-tiled `4x4` register-blocked microkernels parallelized across
+/// equal-area upper-triangular row blocks.
+pub(crate) fn syrk_upper_col_major(m: usize, n: usize, w_cm: &[f64]) -> Result<Matrix> {
+    if w_cm.len() != m * n {
+        return Err(BartikError::DimensionMismatch {
+            context: "syrk_upper_col_major buffer length",
+            expected: m * n,
+            actual: w_cm.len(),
+        });
+    }
+    let mut c_data = vec![0.0; n * n];
+    if m == 0 || n == 0 {
+        return Matrix::new(n, n, c_data);
+    }
+
+    let n_blocks = n.div_ceil(4);
+    let total_area = n_blocks * (n_blocks + 1) / 2;
+    let ops = m.saturating_mul(n).saturating_mul(n) / 2;
+    let n_threads = num_worker_threads_for_work(n_blocks, ops, 262_144);
+
+    let compute_band = |blk: &mut [f64], i0_start: usize, i0_end: usize| {
+        let mut i0 = i0_start;
+        while i0 < i0_end {
+            let local_row = i0 - i0_start;
+            if i0 + 4 <= n {
+                let c0 = &w_cm[i0 * m..(i0 + 1) * m];
+                let c1 = &w_cm[(i0 + 1) * m..(i0 + 2) * m];
+                let c2 = &w_cm[(i0 + 2) * m..(i0 + 3) * m];
+                let c3 = &w_cm[(i0 + 3) * m..(i0 + 4) * m];
+                let mut j0 = i0;
+                while j0 + 4 <= n {
+                    let d0 = &w_cm[j0 * m..(j0 + 1) * m];
+                    let d1 = &w_cm[(j0 + 1) * m..(j0 + 2) * m];
+                    let d2 = &w_cm[(j0 + 2) * m..(j0 + 3) * m];
+                    let d3 = &w_cm[(j0 + 3) * m..(j0 + 4) * m];
+                    let mut acc = [[0.0_f64; 4]; 4];
+                    let mut l0 = 0;
+                    while l0 < m {
+                        let l_end = (l0 + SYRK_L_TILE).min(m);
+                        accumulate_4x4_vt_a(
+                            &c0[l0..l_end],
+                            &c1[l0..l_end],
+                            &c2[l0..l_end],
+                            &c3[l0..l_end],
+                            &d0[l0..l_end],
+                            &d1[l0..l_end],
+                            &d2[l0..l_end],
+                            &d3[l0..l_end],
+                            &mut acc,
+                        );
+                        l0 = l_end;
+                    }
+                    for (ii, acc_row) in acc.iter().enumerate() {
+                        let row_off = (local_row + ii) * n + j0;
+                        let start_jj = if i0 == j0 { ii } else { 0 };
+                        blk[row_off + start_jj..row_off + 4].copy_from_slice(&acc_row[start_jj..4]);
+                    }
+                    j0 += 4;
+                }
+                while j0 < n {
+                    let dj = &w_cm[j0 * m..(j0 + 1) * m];
+                    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+                    for l in 0..m {
+                        let bj = dj[l];
+                        s0 += c0[l] * bj;
+                        s1 += c1[l] * bj;
+                        s2 += c2[l] * bj;
+                        s3 += c3[l] * bj;
+                    }
+                    blk[local_row * n + j0] = s0;
+                    blk[(local_row + 1) * n + j0] = s1;
+                    blk[(local_row + 2) * n + j0] = s2;
+                    blk[(local_row + 3) * n + j0] = s3;
+                    j0 += 1;
+                }
+                i0 += 4;
+            } else {
+                for i in i0..n {
+                    let ci = &w_cm[i * m..(i + 1) * m];
+                    let lr = i - i0_start;
+                    for j in i..n {
+                        blk[lr * n + j] = dot_4x(ci, &w_cm[j * m..(j + 1) * m]);
+                    }
+                }
+                break;
+            }
+        }
+    };
+
+    if n_threads > 1 && n_blocks >= 4 {
+        let target_area = total_area.div_ceil(n_threads);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_threads);
+        let mut cur_b = 0_usize;
+        let mut acc_area = 0_usize;
+        for b in 0..n_blocks {
+            acc_area += n_blocks - b;
+            if acc_area >= target_area && ranges.len() + 1 < n_threads {
+                ranges.push((cur_b * 4, ((b + 1) * 4).min(n)));
+                cur_b = b + 1;
+                acc_area = 0;
+            }
+        }
+        if cur_b * 4 < n {
+            ranges.push((cur_b * 4, n));
+        }
+        let mut rest = c_data.as_mut_slice();
+        thread::scope(|sc| {
+            for (i_start, i_end) in ranges {
+                let rows = i_end - i_start;
+                let (blk, tail) = rest.split_at_mut(rows * n);
+                rest = tail;
+                sc.spawn(move || compute_band(blk, i_start, i_end));
+            }
+        });
+    } else {
+        compute_band(&mut c_data, 0, n);
+    }
+
+    for i in 0..n {
+        for j in 0..i {
+            c_data[i * n + j] = c_data[j * n + i];
+        }
+    }
+    Matrix::new(n, n, c_data)
+}
+
 /// Global override for worker thread count (`0` means auto-detect via `available_parallelism`).
 static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(0);
 
@@ -475,77 +1356,102 @@ impl Matrix {
 
     /// Computes `A^T * v` using cache-sequential row-wise 4x unrolled TwoSum accumulation.
     pub fn transpose_matvec(&self, v: &[f64]) -> Result<Vec<f64>> {
-        if v.len() != self.rows {
-            return Err(BartikError::DimensionMismatch {
-                context: "Matrix::transpose_matvec",
-                expected: self.rows,
-                actual: v.len(),
-            });
+        let mut out = self.transpose_matvec_multi(&[v])?;
+        Ok(out.pop().unwrap_or_default())
+    }
+
+    /// Computes `[A^T * v_0, A^T * v_1, ...]` in a single cache-sequential row pass over `A`
+    /// using 4x unrolled branchless TwoSum accumulation.
+    pub fn transpose_matvec_multi(&self, vs: &[&[f64]]) -> Result<Vec<Vec<f64>>> {
+        let m_vecs = vs.len();
+        if m_vecs == 0 {
+            return Ok(Vec::new());
         }
-        let mut out = vec![0.0; self.cols];
+        for &v in vs {
+            if v.len() != self.rows {
+                return Err(BartikError::DimensionMismatch {
+                    context: "Matrix::transpose_matvec_multi",
+                    expected: self.rows,
+                    actual: v.len(),
+                });
+            }
+        }
+        let mut outs: Vec<Vec<f64>> = (0..m_vecs).map(|_| vec![0.0; self.cols]).collect();
         if self.rows == 0 || self.cols == 0 {
-            return Ok(out);
+            return Ok(outs);
         }
         let rows = self.rows;
         let cols = self.cols;
         let data = &self.data;
-        let work = rows.saturating_mul(cols);
+        let work = rows.saturating_mul(cols).saturating_mul(m_vecs);
         let n_threads = num_worker_threads_for_work(rows, work, PARALLEL_WORK_THRESHOLD * 2);
         if n_threads > 1 {
             let row_chunk = rows.div_ceil(n_threads);
-            let mut partials: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(n_threads);
+            let mut partials: Vec<Vec<(Vec<f64>, Vec<f64>)>> = Vec::with_capacity(n_threads);
             thread::scope(|s| -> Result<()> {
                 let mut handles = Vec::with_capacity(n_threads);
                 let mut start = 0;
                 while start < rows {
                     let end = (start + row_chunk).min(rows);
                     handles.push(s.spawn(move || {
-                        let mut sum = vec![0.0; cols];
-                        let mut comp = vec![0.0; cols];
-                        for (r, &vr) in v.iter().enumerate().take(end).skip(start) {
+                        let mut acc: Vec<(Vec<f64>, Vec<f64>)> = (0..m_vecs)
+                            .map(|_| (vec![0.0; cols], vec![0.0; cols]))
+                            .collect();
+                        for r in start..end {
                             let row = &data[r * cols..(r + 1) * cols];
-                            axpy_two_sum_4x(&mut sum, &mut comp, row, vr);
+                            for (k, &v) in vs.iter().enumerate() {
+                                let (ref mut sum, ref mut comp) = acc[k];
+                                axpy_two_sum_4x(sum, comp, row, v[r]);
+                            }
                         }
-                        (sum, comp)
+                        acc
                     }));
                     start = end;
                 }
                 let mut worker_panicked = false;
                 for h in handles {
                     match h.join() {
-                        Ok(pair) => partials.push(pair),
+                        Ok(chunk_acc) => partials.push(chunk_acc),
                         Err(_) => worker_panicked = true,
                     }
                 }
                 if worker_panicked {
                     return Err(BartikError::IoError(
-                        "worker thread panicked in Matrix::transpose_matvec".to_string(),
+                        "worker thread panicked in Matrix::transpose_matvec_multi".to_string(),
                     ));
                 }
                 Ok(())
             })?;
             let mut total_comp = vec![0.0; cols];
-            for (p_sum, p_comp) in partials {
+            for k in 0..m_vecs {
+                total_comp.fill(0.0);
+                for part in &partials {
+                    let (ref p_sum, ref p_comp) = part[k];
+                    for c in 0..cols {
+                        let (ns, e) = two_sum(outs[k][c], p_sum[c]);
+                        outs[k][c] = ns;
+                        total_comp[c] += e + p_comp[c];
+                    }
+                }
                 for c in 0..cols {
-                    let (ns, e) = two_sum(out[c], p_sum[c]);
-                    out[c] = ns;
-                    total_comp[c] += e + p_comp[c];
+                    outs[k][c] += total_comp[c];
                 }
             }
-            for c in 0..cols {
-                out[c] += total_comp[c];
-            }
         } else {
-            let mut comp = vec![0.0; cols];
-            for (r, &vr) in v.iter().enumerate() {
+            let mut comps: Vec<Vec<f64>> = (0..m_vecs).map(|_| vec![0.0; cols]).collect();
+            for r in 0..rows {
                 let row = &data[r * cols..(r + 1) * cols];
-                axpy_two_sum_4x(&mut out, &mut comp, row, vr);
+                for k in 0..m_vecs {
+                    axpy_two_sum_4x(&mut outs[k], &mut comps[k], row, vs[k][r]);
+                }
             }
-            for c in 0..cols {
-                out[c] += comp[c];
+            for k in 0..m_vecs {
+                for c in 0..cols {
+                    outs[k][c] += comps[k][c];
+                }
             }
         }
-        Ok(out)
+        Ok(outs)
     }
 
     /// Computes matrix-matrix product `A * B` using 4x unrolled inner products over a tiled `B^T`.
@@ -943,13 +1849,227 @@ pub(crate) struct QrColMajorRaw {
     pub qt_rhs: Option<Vec<f64>>,
 }
 
+/// Internal raw output of blocked unpivoted Householder QR (`dgeqrf`).
+pub(crate) struct QrUnpivotedRaw {
+    /// Optional flat column-major thin `Q` (`rank * m`).
+    pub q_cm: Option<Vec<f64>>,
+    /// Detected numerical rank (`n` or `n - 1` when `allow_last_dependent`).
+    pub rank: usize,
+    /// Optional `Q^T * rhs` (length `m`).
+    pub qt_rhs: Option<Vec<f64>>,
+}
+
+/// Fast cache-blocked unpivoted Householder QR (`dgeqrf` + compact WY `build_q`) operating
+/// in-place on column-major `cm` (`n * m`).
+///
+/// Enforces strict diagonal conditioning (`|R_{jj}| > 1e-6 * max_diag`, or `<= 1e-10 * max_diag`
+/// on the final column when `allow_last_dependent` is set). Returns `Ok(None)` immediately on
+/// any near-singularity or borderline column so callers fall back cleanly to column-pivoted
+/// `qr_pivoted_col_major` / SVD without risking IEEE-754 parity regressions.
+pub(crate) fn qr_unpivoted_blocked_col_major(
+    m: usize,
+    n: usize,
+    cm: &mut [f64],
+    build_q: bool,
+    rhs_in: Option<&[f64]>,
+    allow_last_dependent: bool,
+) -> Result<Option<QrUnpivotedRaw>> {
+    if cm.len() != m * n {
+        return Err(BartikError::DimensionMismatch {
+            context: "qr_unpivoted_blocked_col_major buffer length",
+            expected: m * n,
+            actual: cm.len(),
+        });
+    }
+    if m < n || n <= 32 {
+        return Ok(None);
+    }
+
+    let nb = QR_BLOCK_SIZE;
+    let mut ws = QrWorkspace::new(m, n, nb);
+    let mut h_vecs = Vec::with_capacity(n * m - (n * n.saturating_sub(1)) / 2);
+    let mut h_offsets = Vec::with_capacity(n);
+    let mut h_betas = Vec::with_capacity(n);
+    let mut rhs_work: Option<Vec<f64>> = rhs_in.map(|b| b.to_vec());
+
+    let mut max_diag = 0.0_f64;
+    let mut rank = n;
+    let mut k = 0_usize;
+
+    while k < n {
+        let jb_req = nb.min(n - k);
+        let m_rem = m - k;
+        let v_pack = &mut ws.v_pack[..jb_req * m_rem];
+        let t_mat = &mut ws.t_mat[..jb_req * jb_req];
+        v_pack.fill(0.0);
+        t_mat.fill(0.0);
+
+        let mut jb_actual = jb_req;
+        for s in 0..jb_req {
+            let step = k + s;
+            let col = &mut cm[step * m..(step + 1) * m];
+            let norm_x = norm_sq_4x(&col[step..m]).sqrt();
+            if !norm_x.is_finite() || (step == 0 && norm_x == 0.0) {
+                return Ok(None);
+            }
+            if step == 0 || norm_x > max_diag {
+                max_diag = norm_x;
+            }
+            if allow_last_dependent && step == n - 1 {
+                if norm_x <= 1e-10 * max_diag {
+                    rank = n - 1;
+                    jb_actual = s;
+                    break;
+                } else if norm_x <= 1e-6 * max_diag {
+                    return Ok(None);
+                }
+            } else if norm_x <= 1e-6 * max_diag {
+                return Ok(None);
+            }
+
+            let x0 = col[step];
+            let alpha = if x0 >= 0.0 { -norm_x } else { norm_x };
+            let vp_col = &mut v_pack[s * m_rem..(s + 1) * m_rem];
+            vp_col[s] = x0 - alpha;
+            vp_col[s + 1..m_rem].copy_from_slice(&col[step + 1..m]);
+            let v_s = &vp_col[s..m_rem];
+            let vnsq = norm_sq_4x(v_s);
+            let beta = if vnsq > 0.0 { 2.0 / vnsq } else { 0.0 };
+
+            let off = h_vecs.len();
+            h_offsets.push(off);
+            h_vecs.extend_from_slice(v_s);
+            h_betas.push(beta);
+
+            col[step] = alpha;
+            col[step + 1..m].fill(0.0);
+
+            if s + 1 < jb_req && beta > 0.0 {
+                for j in (s + 1)..jb_req {
+                    let cj = &mut cm[(k + j) * m + step..(k + j + 1) * m];
+                    let d = dot_4x(v_s, cj);
+                    axpy_sub_4x(cj, v_s, beta * d);
+                }
+            }
+
+            t_mat[s * jb_req + s] = beta;
+            if s > 0 && beta > 0.0 {
+                let vs_ref = &v_pack[s * m_rem + s..(s + 1) * m_rem];
+                for i in 0..s {
+                    ws.z_buf[i] = -beta * dot_4x(&v_pack[i * m_rem + s..(i + 1) * m_rem], vs_ref);
+                }
+                for i in 0..s {
+                    let mut sum = 0.0;
+                    for p in i..s {
+                        sum += t_mat[i * jb_req + p] * ws.z_buf[p];
+                    }
+                    t_mat[i * jb_req + s] = sum;
+                }
+            }
+        }
+
+        if jb_actual > 0 {
+            // If last panel ended early due to a dependent trailing column, repack T to jb_actual.
+            let tm_slice: &[f64] = if jb_actual == jb_req {
+                &t_mat[..jb_req * jb_req]
+            } else {
+                for i in 0..jb_actual {
+                    for j in i..jb_actual {
+                        ws.f_buf[i * jb_actual + j] = t_mat[i * jb_req + j];
+                    }
+                    for j in 0..i {
+                        ws.f_buf[i * jb_actual + j] = 0.0;
+                    }
+                }
+                &ws.f_buf[..jb_actual * jb_actual]
+            };
+
+            if let Some(ref mut rhs) = rhs_work {
+                apply_compact_wy_left_vec(
+                    &v_pack[..jb_actual * m_rem],
+                    m_rem,
+                    jb_actual,
+                    tm_slice,
+                    rhs,
+                    k,
+                    &mut ws.u_buf[..jb_actual],
+                    &mut ws.w_buf[..jb_actual],
+                );
+            }
+
+            let tail_cols = n - (k + jb_req);
+            if tail_cols > 0 {
+                let trail = &mut cm[(k + jb_req) * m..];
+                let vp_ref = &v_pack[..jb_actual * m_rem];
+                let ops = tail_cols.saturating_mul(m_rem).saturating_mul(jb_actual);
+                let n_threads = num_worker_threads_for_work(tail_cols / 4, ops, 32_768);
+                if n_threads > 1 && tail_cols >= 16 {
+                    let chunk = (tail_cols.div_ceil(n_threads) + 3) & !3;
+                    thread::scope(|sc| {
+                        for blk in trail.chunks_mut(chunk * m) {
+                            sc.spawn(move || {
+                                let mut u_loc = vec![0.0; jb_actual * 4];
+                                let mut w_loc = vec![0.0; jb_actual * 4];
+                                apply_compact_wy_left::<true>(
+                                    vp_ref, m_rem, jb_actual, tm_slice, blk, m, k, &mut u_loc,
+                                    &mut w_loc,
+                                );
+                            });
+                        }
+                    });
+                } else {
+                    apply_compact_wy_left::<true>(
+                        vp_ref,
+                        m_rem,
+                        jb_actual,
+                        tm_slice,
+                        trail,
+                        m,
+                        k,
+                        &mut ws.u_buf[..jb_actual * 4],
+                        &mut ws.w_buf[..jb_actual * 4],
+                    );
+                }
+            }
+        }
+
+        if rank < n {
+            break;
+        }
+        k += jb_req;
+    }
+
+    // Re-check all active diagonals against the final max_diag (which could grow in later panels).
+    for step in 0..rank {
+        let diag = cm[step * m + step].abs();
+        if !diag.is_finite() || diag <= 1e-6 * max_diag {
+            return Ok(None);
+        }
+    }
+
+    let q_cm = if build_q {
+        Some(build_q_compact_wy(
+            m, rank, &h_vecs, &h_offsets, &h_betas, nb, &mut ws,
+        ))
+    } else {
+        None
+    };
+
+    Ok(Some(QrUnpivotedRaw {
+        q_cm,
+        rank,
+        qt_rhs: rhs_work,
+    }))
+}
+
 /// Column-pivoted Householder QR operating in-place on a flat column-major buffer `cm` (`n * m`).
 ///
-/// - Zero `Vec<Vec<f64>>` allocations; Householder vectors are packed into one flat triangle buffer.
-/// - Uses 4x unrolled SIMD dot/axpy kernels and `std::thread::scope` across trailing columns and
-///   thin-`Q` accumulation.
-/// - When `build_q == false` and `rhs_in == Some(b)`, applies reflectors directly to `b` in `O(m*n)`
-///   without ever forming `Q`.
+/// - Uses Quintana-Orti, Sun & Bischof (1998) `dlaqps`-style blocked WY panel updates (`JB = 24`)
+///   with 4-column batched `A^T v` inner products for large matrices (`n > 32`), automatically
+///   flushing early on norm-downdate cancellation hazards.
+/// - Uses compensated `dot_kahan_unchecked` unblocked updates for small matrices (`n <= 32`).
+/// - Accumulates thin `Q` via reverse compact-WY panel multiplications (`I - V T V^T`) across
+///   `std::thread::scope` when `build_q == true`.
 pub(crate) fn qr_pivoted_col_major(
     m: usize,
     n: usize,
@@ -976,6 +2096,7 @@ pub(crate) fn qr_pivoted_col_major(
 
     let k_max = m.min(n);
     let use_compensated = n <= 32;
+    let use_blocked = !use_compensated && k_max > 24;
     let mut perm: Vec<usize> = (0..n).collect();
     let mut col_norms_sq: Vec<f64> = Vec::with_capacity(n);
     let mut init_norms_sq: Vec<f64> = Vec::with_capacity(n);
@@ -990,7 +2111,6 @@ pub(crate) fn qr_pivoted_col_major(
         init_norms_sq.push(nsq);
     }
 
-    // Flat packed Householder vectors (total size <= k_max * m - k_max*(k_max-1)/2).
     let tri_cap = k_max * m - (k_max * k_max.saturating_sub(1)) / 2;
     let mut h_vecs: Vec<f64> = Vec::with_capacity(tri_cap);
     let mut h_offsets: Vec<usize> = Vec::with_capacity(k_max);
@@ -1000,8 +2120,211 @@ pub(crate) fn qr_pivoted_col_major(
     let mut r_diag_max = 0.0_f64;
     let mut rank = 0_usize;
 
+    if use_blocked {
+        let nb = QR_BLOCK_SIZE;
+        let mut ws = QrWorkspace::new(m, n, nb);
+        let mut k = 0_usize;
+        let mut rank_done = false;
+
+        while k < k_max && !rank_done {
+            let jb_max = nb.min(k_max - k);
+            let n_rem = n - k;
+            let mut jb_actual = 0_usize;
+            let mut need_recompute = false;
+
+            for s in 0..jb_max {
+                let step = k + s;
+                let mut pivot = step;
+                let mut best_norm_sq = col_norms_sq[step];
+                for (j, &nsq) in col_norms_sq.iter().enumerate().take(n).skip(step + 1) {
+                    if nsq > best_norm_sq {
+                        best_norm_sq = nsq;
+                        pivot = j;
+                    }
+                }
+
+                if pivot != step {
+                    let (left, right) = cm.split_at_mut(pivot * m);
+                    left[step * m..(step + 1) * m].swap_with_slice(&mut right[..m]);
+                    perm.swap(step, pivot);
+                    col_norms_sq.swap(step, pivot);
+                    init_norms_sq.swap(step, pivot);
+                    for t in 0..s {
+                        ws.f_buf.swap(t * n + (step - k), t * n + (pivot - k));
+                    }
+                }
+
+                // Delayed update of the single pivot column from earlier panel reflectors.
+                let piv_col = &mut cm[step * m..(step + 1) * m];
+                for t in 0..s {
+                    let v_t = &h_vecs[h_offsets[k + t]..h_offsets[k + t] + (m - k - t)];
+                    axpy_sub_4x(&mut piv_col[k + t..m], v_t, ws.f_buf[t * n + s]);
+                }
+
+                let tail_len = m - step;
+                let norm_x = norm_sq_4x(&piv_col[step..m]).sqrt();
+                if step == 0 {
+                    r_diag_max = norm_x;
+                }
+                let tol = (m.max(n) as f64) * f64::EPSILON * r_diag_max;
+                if norm_x == 0.0 || norm_x <= tol {
+                    rank_done = true;
+                    break;
+                }
+
+                rank = step + 1;
+                jb_actual = s + 1;
+
+                let x0 = piv_col[step];
+                let alpha = if x0 >= 0.0 { -norm_x } else { norm_x };
+                let v_offset = h_vecs.len();
+                h_offsets.push(v_offset);
+                h_vecs.push(x0 - alpha);
+                h_vecs.extend_from_slice(&piv_col[step + 1..m]);
+                let v_s = &h_vecs[v_offset..v_offset + tail_len];
+                let v_norm_sq = norm_sq_4x(v_s);
+                let beta = if v_norm_sq > 0.0 {
+                    2.0 / v_norm_sq
+                } else {
+                    0.0
+                };
+                h_betas.push(beta);
+
+                piv_col[step] = alpha;
+                piv_col[step + 1..m].fill(0.0);
+
+                if beta > 0.0 {
+                    if let Some(ref mut rhs) = rhs_work {
+                        let rhs_tail = &mut rhs[step..m];
+                        let dot_vr = dot_kahan_unchecked(v_s, rhs_tail);
+                        axpy_sub_4x(rhs_tail, v_s, beta * dot_vr);
+                    }
+
+                    let rem_cols = n - (step + 1);
+                    if rem_cols > 0 {
+                        let f_s_slice = &mut ws.f_buf[s * n + (s + 1)..s * n + n_rem];
+                        gemv_t_4cols(cm, m, step, step + 1, n, v_s, f_s_slice, beta);
+                        for t in 0..s {
+                            let v_t = &h_vecs[h_offsets[k + t] + (step - (k + t))
+                                ..h_offsets[k + t] + (m - k - t)];
+                            ws.vv[t] = beta * dot_4x(v_t, v_s);
+                        }
+                        if s > 0 {
+                            let (f_prev, f_cur) = ws.f_buf.split_at_mut(s * n);
+                            let f_s_out = &mut f_cur[(s + 1)..n_rem];
+                            for t in 0..s {
+                                let f_t = &f_prev[t * n + (s + 1)..t * n + n_rem];
+                                axpy_sub_4x(f_s_out, f_t, ws.vv[t]);
+                            }
+                        }
+
+                        // Lazily finalize row `step` of trailing columns and downdate norms.
+                        for j_rel in (s + 1)..n_rem {
+                            let j = k + j_rel;
+                            let mut rv = cm[j * m + step];
+                            for t in 0..=s {
+                                let vt0 = h_vecs[h_offsets[k + t] + (step - (k + t))];
+                                rv -= vt0 * ws.f_buf[t * n + j_rel];
+                            }
+                            cm[j * m + step] = rv;
+                            let downdated = col_norms_sq[j] - rv * rv;
+                            if downdated <= 1e-8 * init_norms_sq[j] || downdated < 0.0 {
+                                need_recompute = true;
+                                col_norms_sq[j] = -1.0;
+                            } else {
+                                col_norms_sq[j] = downdated;
+                            }
+                        }
+                    }
+                }
+
+                if need_recompute {
+                    break;
+                }
+            }
+
+            // Apply accumulated panel update to trailing columns k + jb_actual .. n.
+            let tail_start = k + jb_actual;
+            let tail_cols = n - tail_start;
+            if jb_actual > 0 && tail_cols > 0 {
+                let trail = &mut cm[tail_start * m..];
+                let hv_ref = &h_vecs;
+                let ho_ref = &h_offsets;
+                let fb_ref = &ws.f_buf;
+                let ops = tail_cols.saturating_mul(m - k).saturating_mul(jb_actual);
+                let n_threads = num_worker_threads_for_work(tail_cols / 4, ops, 32_768);
+                if n_threads > 1 && tail_cols >= 32 {
+                    let chunk = (tail_cols.div_ceil(n_threads) + 3) & !3;
+                    thread::scope(|sc| {
+                        for (bi, blk) in trail.chunks_mut(chunk * m).enumerate() {
+                            let fc = bi * chunk;
+                            let nc = blk.len() / m;
+                            sc.spawn(move || {
+                                apply_wy_update(
+                                    blk,
+                                    m,
+                                    k,
+                                    nc,
+                                    hv_ref,
+                                    ho_ref,
+                                    jb_actual,
+                                    fb_ref,
+                                    n,
+                                    jb_actual + fc,
+                                );
+                            });
+                        }
+                    });
+                } else {
+                    apply_wy_update(
+                        trail, m, k, tail_cols, hv_ref, ho_ref, jb_actual, fb_ref, n, jb_actual,
+                    );
+                }
+
+                if need_recompute {
+                    for j in tail_start..n {
+                        if col_norms_sq[j] < 0.0 {
+                            let exact_sq = norm_sq_4x(&cm[j * m + tail_start..(j + 1) * m]);
+                            col_norms_sq[j] = exact_sq;
+                            init_norms_sq[j] = exact_sq;
+                        }
+                    }
+                }
+            }
+
+            if jb_actual == 0 {
+                break;
+            }
+            k += jb_actual;
+        }
+
+        let mut r_mat = Matrix::zeros(rank, n)?;
+        for row in 0..rank {
+            let dst_row = &mut r_mat.data[row * n..(row + 1) * n];
+            for (col_idx, dst) in dst_row.iter_mut().enumerate().skip(row) {
+                *dst = cm[col_idx * m + row];
+            }
+        }
+
+        let q_cm = if build_q {
+            Some(build_q_compact_wy(
+                m, rank, &h_vecs, &h_offsets, &h_betas, nb, &mut ws,
+            ))
+        } else {
+            None
+        };
+
+        return Ok(QrColMajorRaw {
+            q_cm,
+            r: r_mat,
+            perm,
+            rank,
+            qt_rhs: rhs_work,
+        });
+    }
+
+    // Small / compensated path (n <= 32 or k_max <= 24).
     for step in 0..k_max {
-        // Select column with largest remaining norm squared.
         let mut pivot = step;
         let mut best_norm_sq = col_norms_sq[step];
         for (j, &nsq) in col_norms_sq.iter().enumerate().take(n).skip(step + 1) {
@@ -1037,7 +2360,6 @@ pub(crate) fn qr_pivoted_col_major(
 
         rank = step + 1;
 
-        // Householder vector v of length m - step packed into h_vecs without new heap allocation.
         let x0 = piv_col[step];
         let alpha = if x0 >= 0.0 { -norm_x } else { norm_x };
         let v_offset = h_vecs.len();
@@ -1058,96 +2380,49 @@ pub(crate) fn qr_pivoted_col_major(
         };
         h_betas.push(beta);
 
-        // Update pivot column explicitly.
         piv_col[step] = alpha;
         piv_col[step + 1..m].fill(0.0);
 
         if beta > 0.0 {
-            // Apply reflector directly to rhs_work if solving A x = b without building Q.
             if let Some(ref mut rhs) = rhs_work {
                 let rhs_tail = &mut rhs[step..m];
                 let dot_vr = dot_kahan_unchecked(v_slice, rhs_tail);
                 axpy_sub_4x(rhs_tail, v_slice, beta * dot_vr);
             }
 
-            // Apply reflector H = I - beta * v * v^T to remaining columns (step + 1)..n.
-            // Use a high per-thread work floor (262_144 ops) so per-step thread spawn never
-            // outweighs in-cache single-threaded AVX2/NEON execution.
             let rem_cols = n - (step + 1);
             if rem_cols > 0 {
-                let ops = rem_cols.saturating_mul(tail_len);
-                let n_threads = num_worker_threads_for_work(rem_cols, ops, 262_144);
                 let trailing_cm = &mut cm[(step + 1) * m..];
                 let trailing_nsq = &mut col_norms_sq[step + 1..];
                 let trailing_init = &mut init_norms_sq[step + 1..];
-
-                if n_threads > 1 {
-                    let col_chunk = rem_cols.div_ceil(n_threads);
-                    thread::scope(|s| {
-                        for ((cm_blk, nsq_blk), init_blk) in trailing_cm
-                            .chunks_mut(col_chunk * m)
-                            .zip(trailing_nsq.chunks_mut(col_chunk))
-                            .zip(trailing_init.chunks_mut(col_chunk))
-                        {
-                            s.spawn(move || {
-                                let count = nsq_blk.len();
-                                for local_j in 0..count {
-                                    let col = &mut cm_blk[local_j * m..(local_j + 1) * m];
-                                    let col_tail = &mut col[step..m];
-                                    let dot_vc = dot_4x(v_slice, col_tail);
-                                    axpy_sub_4x(col_tail, v_slice, beta * dot_vc);
-                                    let r_val = col[step];
-                                    let downdated = nsq_blk[local_j] - r_val * r_val;
-                                    if downdated <= 1e-8 * init_blk[local_j] || downdated < 0.0 {
-                                        let exact_sq = norm_sq_4x(&col[step + 1..m]);
-                                        nsq_blk[local_j] = exact_sq;
-                                        init_blk[local_j] = exact_sq;
-                                    } else {
-                                        nsq_blk[local_j] = downdated;
-                                    }
-                                }
-                            });
-                        }
-                    });
-                } else if use_compensated {
-                    for local_j in 0..rem_cols {
-                        let col = &mut trailing_cm[local_j * m..(local_j + 1) * m];
-                        let col_tail = &mut col[step..m];
-                        let dot_vc = dot_kahan_unchecked(v_slice, col_tail);
-                        axpy_sub_4x(col_tail, v_slice, beta * dot_vc);
-                        let r_val = col[step];
-                        let downdated = trailing_nsq[local_j] - r_val * r_val;
-                        if downdated <= 1e-8 * trailing_init[local_j] || downdated < 0.0 {
-                            let rem = &col[step + 1..m];
-                            let exact_sq = dot_kahan_unchecked(rem, rem);
-                            trailing_nsq[local_j] = exact_sq;
-                            trailing_init[local_j] = exact_sq;
+                for local_j in 0..rem_cols {
+                    let col = &mut trailing_cm[local_j * m..(local_j + 1) * m];
+                    let col_tail = &mut col[step..m];
+                    let dot_vc = if use_compensated {
+                        dot_kahan_unchecked(v_slice, col_tail)
+                    } else {
+                        dot_4x(v_slice, col_tail)
+                    };
+                    axpy_sub_4x(col_tail, v_slice, beta * dot_vc);
+                    let r_val = col[step];
+                    let downdated = trailing_nsq[local_j] - r_val * r_val;
+                    if downdated <= 1e-8 * trailing_init[local_j] || downdated < 0.0 {
+                        let rem = &col[step + 1..m];
+                        let exact_sq = if use_compensated {
+                            dot_kahan_unchecked(rem, rem)
                         } else {
-                            trailing_nsq[local_j] = downdated;
-                        }
-                    }
-                } else {
-                    for local_j in 0..rem_cols {
-                        let col = &mut trailing_cm[local_j * m..(local_j + 1) * m];
-                        let col_tail = &mut col[step..m];
-                        let dot_vc = dot_4x(v_slice, col_tail);
-                        axpy_sub_4x(col_tail, v_slice, beta * dot_vc);
-                        let r_val = col[step];
-                        let downdated = trailing_nsq[local_j] - r_val * r_val;
-                        if downdated <= 1e-8 * trailing_init[local_j] || downdated < 0.0 {
-                            let exact_sq = norm_sq_4x(&col[step + 1..m]);
-                            trailing_nsq[local_j] = exact_sq;
-                            trailing_init[local_j] = exact_sq;
-                        } else {
-                            trailing_nsq[local_j] = downdated;
-                        }
+                            norm_sq_4x(rem)
+                        };
+                        trailing_nsq[local_j] = exact_sq;
+                        trailing_init[local_j] = exact_sq;
+                    } else {
+                        trailing_nsq[local_j] = downdated;
                     }
                 }
             }
         }
     }
 
-    // Build upper-triangular R (rank x n, row-major).
     let mut r_mat = Matrix::zeros(rank, n)?;
     for row in 0..rank {
         let dst_row = &mut r_mat.data[row * n..(row + 1) * n];
@@ -1156,59 +2431,23 @@ pub(crate) fn qr_pivoted_col_major(
         }
     }
 
-    // Accumulate thin Q (m x rank, stored column-major as rank * m) only if requested.
     let q_cm = if build_q {
         let mut q_buf = vec![0.0; rank * m];
-        if rank > 0 {
-            let q_ops = (rank * rank / 2).saturating_mul(m);
-            let n_threads = num_worker_threads_for_work(rank, q_ops, 16_384);
-            let h_vecs_ref = &h_vecs;
-            let h_offsets_ref = &h_offsets;
-            let h_betas_ref = &h_betas;
-
-            if n_threads > 1 {
-                let col_chunk = rank.div_ceil(n_threads);
-                thread::scope(|s| {
-                    for (blk_idx, q_blk) in q_buf.chunks_mut(col_chunk * m).enumerate() {
-                        let j_start = blk_idx * col_chunk;
-                        let count = q_blk.len() / m;
-                        s.spawn(move || {
-                            for local_j in 0..count {
-                                let j = j_start + local_j;
-                                let e = &mut q_blk[local_j * m..(local_j + 1) * m];
-                                e[j] = 1.0;
-                                for step in (0..=j).rev() {
-                                    let beta = h_betas_ref[step];
-                                    if beta > 0.0 {
-                                        let off = h_offsets_ref[step];
-                                        let v = &h_vecs_ref[off..off + (m - step)];
-                                        let e_tail = &mut e[step..m];
-                                        let dot_ve = dot_4x(v, e_tail);
-                                        axpy_sub_4x(e_tail, v, beta * dot_ve);
-                                    }
-                                }
-                            }
-                        });
-                    }
-                });
-            } else {
-                for j in 0..rank {
-                    let e = &mut q_buf[j * m..(j + 1) * m];
-                    e[j] = 1.0;
-                    for step in (0..=j).rev() {
-                        let beta = h_betas_ref[step];
-                        if beta > 0.0 {
-                            let off = h_offsets_ref[step];
-                            let v = &h_vecs_ref[off..off + (m - step)];
-                            let e_tail = &mut e[step..m];
-                            let dot_ve = if use_compensated {
-                                dot_kahan_unchecked(v, e_tail)
-                            } else {
-                                dot_4x(v, e_tail)
-                            };
-                            axpy_sub_4x(e_tail, v, beta * dot_ve);
-                        }
-                    }
+        for j in 0..rank {
+            let e = &mut q_buf[j * m..(j + 1) * m];
+            e[j] = 1.0;
+            for step in (0..=j).rev() {
+                let beta = h_betas[step];
+                if beta > 0.0 {
+                    let off = h_offsets[step];
+                    let v = &h_vecs[off..off + (m - step)];
+                    let e_tail = &mut e[step..m];
+                    let dot_ve = if use_compensated {
+                        dot_kahan_unchecked(v, e_tail)
+                    } else {
+                        dot_4x(v, e_tail)
+                    };
+                    axpy_sub_4x(e_tail, v, beta * dot_ve);
                 }
             }
         }
@@ -1622,7 +2861,9 @@ pub(crate) struct CholeskyFactor {
 }
 
 impl CholeskyFactor {
-    /// Factors symmetric positive definite matrix `a` into lower-triangular `L`.
+    /// Factors symmetric positive definite matrix `a` into lower-triangular `L`
+    /// using right-looking blocked panels (`CHOL_BLOCK_SIZE = 24`) with `4x4` register-blocked
+    /// trailing symmetric rank-`k` updates for `n > 48`.
     pub(crate) fn factor(a: &Matrix) -> Result<Self> {
         if a.rows() != a.cols() {
             return Err(BartikError::DimensionMismatch {
@@ -1632,33 +2873,183 @@ impl CholeskyFactor {
             });
         }
         let n = a.rows();
-        let mut l = vec![0.0; n * n];
-        for i in 0..n {
-            let i_off = i * n;
-            for j in 0..=i {
-                let sum = if j > 0 {
-                    let (upper, lower) = l.split_at(i_off);
-                    if i == j {
-                        norm_sq_4x(&lower[..j])
+        if n <= 48 {
+            let mut l = vec![0.0; n * n];
+            for i in 0..n {
+                let i_off = i * n;
+                for j in 0..=i {
+                    let sum = if j > 0 {
+                        let (upper, lower) = l.split_at(i_off);
+                        if i == j {
+                            norm_sq_4x(&lower[..j])
+                        } else {
+                            dot_4x(&lower[..j], &upper[j * n..j * n + j])
+                        }
                     } else {
-                        dot_4x(&lower[..j], &upper[j * n..j * n + j])
+                        0.0
+                    };
+                    let diff = a.data[i_off + j] - sum;
+                    if i == j {
+                        if !diff.is_finite() || diff <= 0.0 {
+                            return Err(BartikError::SingularMatrix {
+                                context: "cholesky_solve",
+                            });
+                        }
+                        l[i_off + j] = diff.sqrt();
+                    } else {
+                        l[i_off + j] = diff / l[j * n + j];
                     }
-                } else {
-                    0.0
-                };
-                let diff = a.data[i_off + j] - sum;
-                if i == j {
-                    if !diff.is_finite() || diff <= 0.0 {
-                        return Err(BartikError::SingularMatrix {
-                            context: "cholesky_solve",
-                        });
-                    }
-                    l[i_off + j] = diff.sqrt();
-                } else {
-                    l[i_off + j] = diff / l[j * n + j];
                 }
             }
+            return Ok(Self { n, l });
         }
+
+        let mut l = a.data.clone();
+        let mut l21 = vec![0.0; n * CHOL_BLOCK_SIZE];
+        let mut k = 0_usize;
+        while k < n {
+            let jb = CHOL_BLOCK_SIZE.min(n - k);
+            // 1. Unblocked Cholesky on diagonal block k..k+jb.
+            for ii in 0..jb {
+                let i = k + ii;
+                let i_off = i * n;
+                for jj in 0..=ii {
+                    let j = k + jj;
+                    let sum = if jj > 0 {
+                        let (upper, lower) = l.split_at(i_off);
+                        if ii == jj {
+                            norm_sq_4x(&lower[k..k + jj])
+                        } else {
+                            dot_4x(&lower[k..k + jj], &upper[j * n + k..j * n + k + jj])
+                        }
+                    } else {
+                        0.0
+                    };
+                    let diff = l[i_off + j] - sum;
+                    if ii == jj {
+                        if !diff.is_finite() || diff <= 0.0 {
+                            return Err(BartikError::SingularMatrix {
+                                context: "cholesky_solve",
+                            });
+                        }
+                        l[i_off + j] = diff.sqrt();
+                    } else {
+                        l[i_off + j] = diff / l[j * n + j];
+                    }
+                }
+            }
+
+            let tail = k + jb;
+            if tail < n {
+                // 2. Triangular solve on panel L[tail..n, k..tail] = A_21 * L_kk^{-T}.
+                for i in tail..n {
+                    let (upper, lower) = l.split_at_mut(i * n);
+                    for jj in 0..jb {
+                        let j = k + jj;
+                        let sum = if jj > 0 {
+                            dot_4x(&lower[k..k + jj], &upper[j * n + k..j * n + k + jj])
+                        } else {
+                            0.0
+                        };
+                        lower[j] = (lower[j] - sum) / upper[j * n + j];
+                    }
+                }
+
+                // 3. Trailing lower-triangular rank-jb update: A_22 -= L_21 * L_21^T (4x4 tiled).
+                let rem = n - tail;
+                let syrk_ops = rem.saturating_mul(rem).saturating_mul(jb) / 2;
+                let n_threads = num_worker_threads_for_work(rem / 4, syrk_ops, 262_144);
+                let tail_part = &mut l[tail * n..];
+                let l21_used = &mut l21[..rem * jb];
+                for li in 0..rem {
+                    let src = &tail_part[li * n + k..li * n + k + jb];
+                    l21_used[li * jb..(li + 1) * jb].copy_from_slice(src);
+                }
+                let l21_ref: &[f64] = l21_used;
+
+                let update_band = |blk: &mut [f64], li_start: usize, li_end: usize| {
+                    let mut li = li_start;
+                    while li < li_end {
+                        let lr = li - li_start;
+                        if li + 4 <= rem {
+                            let r0 = &l21_ref[li * jb..(li + 1) * jb];
+                            let r1 = &l21_ref[(li + 1) * jb..(li + 2) * jb];
+                            let r2 = &l21_ref[(li + 2) * jb..(li + 3) * jb];
+                            let r3 = &l21_ref[(li + 3) * jb..(li + 4) * jb];
+                            let mut lj = 0_usize;
+                            while lj + 4 <= li {
+                                let c0 = &l21_ref[lj * jb..(lj + 1) * jb];
+                                let c1 = &l21_ref[(lj + 1) * jb..(lj + 2) * jb];
+                                let c2 = &l21_ref[(lj + 2) * jb..(lj + 3) * jb];
+                                let c3 = &l21_ref[(lj + 3) * jb..(lj + 4) * jb];
+                                let mut acc = [[0.0_f64; 4]; 4];
+                                accumulate_4x4_vt_a(r0, r1, r2, r3, c0, c1, c2, c3, &mut acc);
+                                for (ii, acc_row) in acc.iter().enumerate() {
+                                    let off = (lr + ii) * n + tail + lj;
+                                    blk[off] -= acc_row[0];
+                                    blk[off + 1] -= acc_row[1];
+                                    blk[off + 2] -= acc_row[2];
+                                    blk[off + 3] -= acc_row[3];
+                                }
+                                lj += 4;
+                            }
+                            for ii in 0..4 {
+                                let ri = &l21_ref[(li + ii) * jb..(li + ii + 1) * jb];
+                                let off = (lr + ii) * n + tail;
+                                for j in lj..=(li + ii) {
+                                    let cj = &l21_ref[j * jb..(j + 1) * jb];
+                                    blk[off + j] -= dot_4x(ri, cj);
+                                }
+                            }
+                            li += 4;
+                        } else {
+                            for i in li..rem {
+                                let ri = &l21_ref[i * jb..(i + 1) * jb];
+                                let off = (i - li_start) * n + tail;
+                                for j in 0..=i {
+                                    let cj = &l21_ref[j * jb..(j + 1) * jb];
+                                    blk[off + j] -= dot_4x(ri, cj);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                };
+
+                if n_threads > 1 && rem >= 96 {
+                    let n_blk = rem.div_ceil(4);
+                    let total_area = n_blk * (n_blk + 1) / 2;
+                    let target = total_area.div_ceil(n_threads);
+                    let mut ranges = Vec::with_capacity(n_threads);
+                    let mut cur = 0_usize;
+                    let mut acc = 0_usize;
+                    for b in 0..n_blk {
+                        acc += b + 1;
+                        if acc >= target && ranges.len() + 1 < n_threads {
+                            ranges.push((cur * 4, ((b + 1) * 4).min(rem)));
+                            cur = b + 1;
+                            acc = 0;
+                        }
+                    }
+                    if cur * 4 < rem {
+                        ranges.push((cur * 4, rem));
+                    }
+                    let mut rest = tail_part;
+                    thread::scope(|sc| {
+                        for (s_i, e_i) in ranges {
+                            let rows = e_i - s_i;
+                            let (blk, tail_slice) = rest.split_at_mut(rows * n);
+                            rest = tail_slice;
+                            sc.spawn(move || update_band(blk, s_i, e_i));
+                        }
+                    });
+                } else {
+                    update_band(tail_part, 0, rem);
+                }
+            }
+            k = tail;
+        }
+
         Ok(Self { n, l })
     }
 

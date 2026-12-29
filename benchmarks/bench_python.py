@@ -836,6 +836,7 @@ def main() -> None:
             raise FileNotFoundError(f"Dataset not found: {csv_path} (run generate_data.py first)")
         datasets[name] = benchmark_csv(csv_path, runs=args.runs, include_vectors=not args.no_vectors)
 
+    scale_ms_median = float(datasets["scale"]["timing"]["median_ms"])
     payload = {
         "engine": "python_numpy_scipy",
         "python_version": sys.version.split()[0],
@@ -848,6 +849,7 @@ def main() -> None:
             "MKL_NUM_THREADS": os.environ.get("MKL_NUM_THREADS"),
         },
         "peak_rss_mb": _peak_rss_mb(),
+        "scale_ms_median": scale_ms_median,
         "datasets": datasets,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -858,7 +860,8 @@ def main() -> None:
         "output": str(args.output),
         "peak_rss_mb": payload["peak_rss_mb"],
         "parity_median_ms": datasets["parity"]["timing"]["median_ms"],
-        "scale_median_ms": datasets["scale"]["timing"]["median_ms"],
+        "scale_median_ms": scale_ms_median,
+        "scale_ms_median": scale_ms_median,
         "parity_beta_ssiv": datasets["parity"]["beta_ssiv"],
         "scale_beta_ssiv": datasets["scale"]["beta_ssiv"],
     }
